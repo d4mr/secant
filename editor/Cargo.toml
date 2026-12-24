@@ -1,0 +1,70 @@
+[package]
+name = "secant-editor"
+version = "0.0.1"
+edition = "2024"
+description = "Buffers, display maps, highlighting, diff and streaming text for Secant: a code editor and read-only code blocks."
+license = "MIT"
+publish = false
+
+[features]
+default = []
+# Kit materials and finishes around the editor chrome. Off by default so the
+# editor never forces the kit on anyone.
+kit = ["dep:secant-kit"]
+# The terminal view, on libghostty-vt. Needs the library built first:
+# `CARGO_TARGET_DIR=<target> editor/term/fetch-libghostty.sh`.
+term = ["dep:secant-term"]
+# Terminal panes above the raw terminal view: commands as blocks (through
+# shell integration), an editor for the prompt, split panes and tabs.
+workspace = ["term"]
+
+[dependencies]
+secant = { path = "..", default-features = false }
+secant-kit = { path = "../kit", optional = true }
+secant-term = { path = "term", optional = true }
+# Lines end at `\n` only (the buffer normalizes `\r`): without
+# `unicode_lines` the rope agrees with the highlighter and the display map.
+ropey = { version = "1.6", default-features = false, features = ["simd"] }
+unicode-segmentation = "1.12"
+unicode-width = "0.2"
+regex = { version = "1.11", default-features = false, features = ["std", "unicode", "perf"] }
+similar = "2.7"
+# Markdown block structure and inline parsing (MIT).
+pulldown-cmark = { version = "0.13", default-features = false }
+
+[dev-dependencies]
+secant = { path = "..", features = ["gpu"] }
+secant-shell = { path = "../shell" }
+
+[[example]]
+name = "snapshot"
+
+[[example]]
+name = "transcript"
+
+[[example]]
+name = "agent_transcript"
+
+[[test]]
+name = "terminal"
+required-features = ["term"]
+
+[[test]]
+name = "shell_integration"
+required-features = ["workspace"]
+
+[[test]]
+name = "workspace"
+required-features = ["workspace"]
+
+[[example]]
+name = "agent_terminal"
+required-features = ["term"]
+
+[[example]]
+name = "play_terminal"
+required-features = ["term"]
+
+[[example]]
+name = "terminal_replay"
+required-features = ["term"]

@@ -1,0 +1,112 @@
+[package]
+name = "secant-shell"
+version = "0.0.1"
+edition = "2024"
+description = "A window host for Secant apps and demos: one `cargo run`, no hand-written platform host."
+license = "MIT"
+publish = false
+
+# Embedders never depend on this crate, and core never does: it is one host
+# among many, written against core's public API.
+[dependencies]
+secant = { path = ".." }
+
+# AppKit directly, not winit: translucency (NSVisualEffectView and the
+# newer glass view), the transparent title bar, traffic-light placement,
+# NSTextInputClient and display-link pacing all need the real NSView and
+# NSWindow. objc2 and its framework crates are MIT / Apache-2.0 / Zlib.
+[target.'cfg(target_os = "macos")'.dependencies]
+# The same VoiceOver wiring an embedder uses.
+secant = { path = "..", features = ["macos-embed"] }
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSArray",
+    "NSAttributedString",
+    "NSDate",
+    "NSDictionary",
+    "NSGeometry",
+    "NSNotification",
+    "NSObject",
+    "NSRange",
+    "NSRunLoop",
+    "NSString",
+    "NSTimer",
+    "NSValue",
+    "objc2-core-foundation",
+] }
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSAppearance",
+    "NSApplication",
+    "NSButton",
+    "NSColor",
+    "NSControl",
+    "NSCursor",
+    "NSEvent",
+    "NSGraphics",
+    "NSGraphicsContext",
+    "NSMenu",
+    "NSMenuItem",
+    "NSPasteboard",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSWorkspace",
+    "NSScreen",
+    "NSTextInputClient",
+    "NSTextInputContext",
+    "NSTrackingArea",
+    "NSView",
+    "NSVisualEffectView",
+    "NSWindow",
+    "objc2-core-foundation",
+    "objc2-quartz-core",
+] }
+objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "CALayer", "CABase", "CAFrameRateRange", "CAMetalLayer", "CAMetalDisplayLink", "objc2-metal", "objc2-core-foundation", "objc2-core-graphics"] }
+# The layer's color space (the pacing benchmark tags it sRGB).
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGColorSpace"] }
+# The GPU's load for the frame log: this process's GPU time and how busy
+# the whole GPU is, from the accelerator's registry entries.
+objc2-io-kit = { version = "0.3", default-features = false, features = ["std", "libc"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFString", "CFBase"] }
+libc = "0.2"
+
+[dev-dependencies]
+secant-kit = { path = "../kit" }
+png = "0.18"
+
+# Calling the view from the run loop, as an input method does.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+block2 = "0.6"
+
+[[test]]
+name = "window"
+harness = false
+
+[[test]]
+name = "a11y_window"
+harness = false
+
+[[test]]
+name = "text_input_window"
+harness = false
+
+[[test]]
+name = "chrome_window"
+harness = false
+
+[[test]]
+name = "chrome_walk"
+harness = false
+
+[[test]]
+name = "frame_pacing"
+harness = false
+
+[[test]]
+name = "chrome_drag"
+harness = false
+
+[[test]]
+name = "pacing_default"
+harness = false

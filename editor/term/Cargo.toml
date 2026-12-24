@@ -1,0 +1,16 @@
+[package]
+name = "secant-term"
+version = "0.0.1"
+edition = "2024"
+description = "A thin safe binding to libghostty-vt (terminal state, rendering snapshot, key/mouse/paste encoding) and a pty, for Secant's terminal view."
+license = "MIT"
+publish = false
+links = "ghostty-vt"
+
+[dependencies]
+libc = "0.2"
+
+[build-dependencies]
+# Bindings are generated from the pinned headers at build time, so they can
+# never drift from the library they link (BSD-3-Clause).
+bindgen = { version = "0.72", default-features = false, features = ["runtime"] }
