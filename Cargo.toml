@@ -41,15 +41,15 @@ accesskit = "0.24"
 [target.'cfg(target_vendor = "apple")'.dependencies]
 objc2 = { version = "0.6", optional = true }
 block2 = { version = "0.6", optional = true }
-objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFCGTypes", "CFString"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFCGTypes", "CFDictionary", "CFNotificationCenter", "CFString"] }
+# Same bindings as Fontique, including when shaping without a GPU.
+objc2-core-text = { version = "0.3", default-features = false, features = ["CTFont", "CTFontManager"] }
 objc2-metal = { version = "0.3", optional = true, default-features = false, features = ["std", "MTLDevice", "MTLDrawable", "MTLPixelFormat", "MTLTexture", "MTLResource", "MTLAllocation", "MTLCommandBuffer", "MTLCommandQueue", "MTLBlitCommandEncoder", "MTLCommandEncoder", "MTLTypes", "objc2-core-foundation", "objc2-io-surface", "block2"] }
 # A host's IOSurface as a texture, without a copy (`gpu::Surface::set_io_surface`).
 objc2-io-surface = { version = "0.3", optional = true, default-features = false, features = ["std", "IOSurfaceRef", "IOSurfaceTypes", "objc2"] }
 objc2-quartz-core = { version = "0.3", optional = true, default-features = false, features = ["std", "CALayer", "CAMetalLayer", "CABase", "objc2-metal", "objc2-core-foundation"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-# Same bindings as Fontique, including when shaping without a GPU.
-objc2-core-text = { version = "0.3", default-features = false, features = ["CTFont"] }
 # The accessibility tree to VoiceOver. It is built on an older objc2; the
 # two meet only through raw view pointers.
 accesskit_macos = { version = "0.26", optional = true }
@@ -80,6 +80,11 @@ objc2 = "0.6"
 name = "macos_access"
 harness = false
 required-features = ["macos-embed"]
+
+# The system's font changes arrive on the main thread's run loop.
+[[test]]
+name = "installed_fonts"
+harness = false
 
 [[example]]
 name = "tabs"

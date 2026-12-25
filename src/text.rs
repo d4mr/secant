@@ -4,6 +4,8 @@
 //! plain data (glyph ids and positions per font), so the core can measure
 //! and lay out text without a GPU; rasterizing glyphs is the renderer's job.
 
+#[cfg(target_vendor = "apple")]
+mod installed;
 #[cfg(target_os = "macos")]
 mod macos;
 
@@ -477,10 +479,20 @@ fn register_mono(fonts: &mut FontContext) {
     }
 }
 
+/// Every font on the system, and the mono family.
+fn read_fonts() -> FontContext {
+    let mut fonts = FontContext::new();
+    register_mono(&mut fonts);
+    fonts
+}
+
 impl Default for TextSystem {
     fn default() -> Self {
-        let mut fonts = FontContext::new();
-        register_mono(&mut fonts);
+        #[cfg(target_vendor = "apple")]
+        let mut fonts = installed::fonts();
+        // Nothing here says when the fonts change, so every `Ui` reads them.
+        #[cfg(not(target_vendor = "apple"))]
+        let mut fonts = read_fonts();
         DEFAULT_SYMBOLS.get_or_init(|| default_symbols(&mut fonts));
         TextSystem {
             fonts,
