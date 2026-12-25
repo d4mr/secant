@@ -1,3 +1,58 @@
+# `tests/suite.rs` runs these files as one binary. They keep a target each, so
+# `--test <name>` still works, but `cargo test` doesn't link them all.
+test = [
+    # AppKit wants the main thread, which the test harness does not run on.
+    { name = "macos_access", harness = false, required-features = ["macos-embed"] },
+    { name = "a11y", test = false },
+    { name = "color", test = false },
+    { name = "context", test = false },
+    { name = "core", test = false },
+    { name = "custom", test = false },
+    { name = "damage_chrome", test = false },
+    { name = "damage_text", test = false },
+    { name = "drag", test = false },
+    { name = "embed", test = false },
+    { name = "field", test = false },
+    { name = "field_parity", test = false },
+    { name = "field_utf16", test = false },
+    { name = "focus", test = false },
+    { name = "focus_change", test = false },
+    { name = "font_fallback", test = false },
+    { name = "fonts", test = false },
+    { name = "gpu", test = false },
+    { name = "incremental_layout", test = false },
+    { name = "io_surface", test = false },
+    { name = "keep", test = false },
+    { name = "keys", test = false },
+    { name = "layers", test = false },
+    { name = "layout", test = false },
+    { name = "macos_input", test = false },
+    { name = "memo", test = false },
+    { name = "mono_upright", test = false },
+    { name = "needs", test = false },
+    { name = "paint", test = false },
+    { name = "pixel_scale", test = false },
+    { name = "pixels", test = false },
+    { name = "pointer", test = false },
+    { name = "press", test = false },
+    { name = "redraw", test = false },
+    { name = "rich_spans", test = false },
+    { name = "rich_text", test = false },
+    { name = "rings", test = false },
+    { name = "rounding", test = false },
+    { name = "scopes", test = false },
+    { name = "scroll", test = false },
+    { name = "targets", test = false },
+    { name = "tasks", test = false },
+    { name = "text_breadth", test = false },
+    { name = "text_parity", test = false },
+    { name = "theme_scope", test = false },
+    { name = "timers", test = false },
+    { name = "transitions", test = false },
+    { name = "vector", test = false },
+    { name = "waker", test = false },
+]
+
 [package]
 name = "secant"
 version = "0.0.1"
@@ -74,12 +129,6 @@ core-graphics = "0.24"
 core-foundation = "0.10"
 # A real NSView for `tests/macos_access.rs`.
 objc2 = "0.6"
-
-# AppKit wants the main thread, which the test harness does not run on.
-[[test]]
-name = "macos_access"
-harness = false
-required-features = ["macos-embed"]
 
 [[example]]
 name = "tabs"

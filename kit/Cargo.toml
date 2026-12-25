@@ -1,3 +1,21 @@
+# `tests/suite.rs` runs these files as one binary. They keep a target each, so
+# `--test <name>` still works, but `cargo test` doesn't link them all.
+test = [
+    { name = "chrome", test = false },
+    { name = "components", test = false },
+    { name = "elevation", test = false },
+    { name = "gallery", test = false },
+    { name = "icon_sheet", test = false },
+    { name = "legibility", test = false },
+    { name = "materials", test = false },
+    { name = "notice", test = false },
+    { name = "parts", test = false },
+    { name = "peek_badge", test = false },
+    { name = "row_groups", test = false },
+    { name = "space_icons", test = false },
+    { name = "spaces", test = false },
+]
+
 [package]
 name = "secant-kit"
 version = "0.0.1"
