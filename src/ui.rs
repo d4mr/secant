@@ -592,6 +592,8 @@ pub struct Ui {
     // Built lazily for hosts that query keyed geometry. Indices survive
     // scrolling and animation. Rectangles always come from the latest paint.
     first_by_key: std::cell::OnceCell<HashMap<String, usize>>,
+    /// The key of the element the view returned, which nothing goes by.
+    root_key: Option<String>,
     pub(crate) painted: Vec<Painted>,
     pub(crate) presented: HashMap<String, Presented>,
     /// The paths of the elements the last frame held ([`El::held`]).
@@ -813,6 +815,7 @@ impl Ui {
             theme: Theme::resolve(theme),
             nodes: Vec::new(),
             first_by_key: Default::default(),
+            root_key: None,
             painted: Vec::new(),
             presented: HashMap::new(),
             held_back: Default::default(),
@@ -2333,7 +2336,13 @@ impl Ui {
                 },
                 Request::FocusKey(key) => {
                     if !self.focus_key(&key) {
-                        self.diagnose(format!("`act.focus_key(\"{key}\")` found no focusable element keyed `{key}`."));
+                        // The one place a key is given and not there.
+                        let root = if self.root_key.as_deref() == Some(&*key) {
+                            " It is the key of the element the view returns, which is always called `root`: put that element inside another."
+                        } else {
+                            ""
+                        };
+                        self.diagnose(format!("`act.focus_key(\"{key}\")` found no focusable element keyed `{key}`.{root}"));
                     }
                 }
                 Request::Select(name, anchor, focus) => match self.find_target(&name) {
@@ -2482,6 +2491,7 @@ impl Ui {
         if root.scope.is_none() {
             root.scope = Some("".into());
         }
+        self.root_key = root.key.as_ref().map(|key| key.as_str().to_owned());
         let preview = match &self.dnd {
             Some(Dnd { active: true, kind: DragKind::Payload(spec), .. }) => spec.preview.clone().map(|p| (p, false)),
             _ => self.landing.as_ref().map(|l| (l.preview.clone(), true)),

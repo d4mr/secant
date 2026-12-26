@@ -677,7 +677,8 @@ pub fn field(value: State<String>) -> El {
 }
 
 impl El {
-    /// Identity among siblings. `each` sets this for you.
+    /// Identity among siblings. `each` sets this for you. The element a
+    /// window's view returns has none: it is called `root`, whatever its key.
     pub fn key(mut self, key: impl Into<Id>) -> Self {
         self.key = Some(key.into());
         self
