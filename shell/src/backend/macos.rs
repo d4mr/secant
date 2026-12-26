@@ -50,7 +50,7 @@ use crate::remote::Ask;
 use crate::script::{Driver, NativePointer, Outcome, Runner, Script};
 use crate::stage;
 use crate::window::{
-    AppearanceMode, Command, Host, SystemMaterial, Titlebar, Translucency, Window, apply_appearance, route_key, run_on_moved, run_on_show,
+    AppearanceMode, Command, Host, SystemMaterial, Titlebar, Translucency, Window, apply_appearance, route_key, run_on_hide, run_on_moved, run_on_show,
 };
 use crate::{Backend, Pane, Shell};
 
@@ -1398,13 +1398,15 @@ fn hide_panel(index: usize) {
         pane.held = None;
         pane.pane.ui.input(Input::PointerLeave);
         stop(pane);
-        Some(pane.window.clone())
+        let commands = run_on_hide(&mut pane.pane.ui, &pane.pane.window, index, pane.dark, pane.pane.material);
+        Some((pane.window.clone(), commands))
     })
     .flatten();
-    if let Some(window) = window {
+    if let Some((window, commands)) = window {
         // Only a window ordered out gives the keyboard back.
         window.orderOut(None);
         stand_by(index);
+        apply_commands(index, commands);
     }
 }
 

@@ -76,15 +76,21 @@ fn views_see_the_scale_the_window_is_drawn_at() {
 }
 
 #[test]
-fn a_panel_runs_its_hook_each_time_it_is_shown() {
+fn a_panel_runs_its_hooks_each_time_it_comes_and_goes() {
     let shown = std::rc::Rc::new(std::cell::Cell::new(0));
     let count = shown.clone();
+    let hidden = std::rc::Rc::new(std::cell::Cell::new(0));
+    let gone = hidden.clone();
     let window = Window::new("Palette").size(320.0, 200.0).panel().on_show(move |host| {
         count.set(count.get() + 1);
         // Asking again from inside is not another time.
         host.show();
     });
+    let window = window.on_hide(move |host| {
+        gone.set(gone.get() + 1);
+        host.hide();
+    });
     let script = Script::new().frames(1).with(|host| host.show()).frames(1).with(|host| host.hide()).with(|host| host.show()).settle();
     Shell::new().window(window, theme(), counter).script(script).headless().run().expect("the script runs");
-    assert_eq!(shown.get(), 2);
+    assert_eq!((shown.get(), hidden.get()), (2, 1));
 }

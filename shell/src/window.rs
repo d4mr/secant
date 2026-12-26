@@ -181,6 +181,7 @@ pub struct Window {
     pub(crate) panel: bool,
     pub(crate) remote: Option<Remote>,
     pub(crate) on_show: Option<ShowHook>,
+    pub(crate) on_hide: Option<ShowHook>,
     pub(crate) homing: bool,
     pub(crate) away: (f64, f64),
     pub(crate) on_moved: Option<MovedHook>,
@@ -206,6 +207,7 @@ impl Window {
             panel: false,
             remote: None,
             on_show: None,
+            on_hide: None,
             homing: false,
             away: (0.0, 0.0),
             on_moved: None,
@@ -330,6 +332,14 @@ impl Window {
     /// its first frame is drawn: clear the last query, take the focus.
     pub fn on_show(mut self, hook: impl Fn(&mut Host) + 'static) -> Self {
         self.on_show = Some(Rc::new(hook));
+        self
+    }
+
+    /// Run each time a [`panel`](Window::panel) has gone out of sight, for
+    /// whatever reason: asked to, or the keyboard went elsewhere. Put back
+    /// here what was taken only while it was up.
+    pub fn on_hide(mut self, hook: impl Fn(&mut Host) + 'static) -> Self {
+        self.on_hide = Some(Rc::new(hook));
         self
     }
 
@@ -478,6 +488,17 @@ pub(crate) fn run_on_show(ui: &mut Ui, window: &Window, index: usize, dark: bool
         hook(&mut Host { ui, index, dark, material, commands: &mut commands });
     }
     commands.retain(|command| !matches!(command, Command::Show(_)));
+    commands
+}
+
+/// Run a window's `on_hide` hook. Returns what it asked of the window, but
+/// for being hidden, which it already is.
+pub(crate) fn run_on_hide(ui: &mut Ui, window: &Window, index: usize, dark: bool, material: SystemMaterial) -> Vec<Command> {
+    let mut commands = Vec::new();
+    if let Some(hook) = window.on_hide.clone() {
+        hook(&mut Host { ui, index, dark, material, commands: &mut commands });
+    }
+    commands.retain(|command| !matches!(command, Command::Hide));
     commands
 }
 

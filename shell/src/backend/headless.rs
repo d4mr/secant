@@ -11,7 +11,7 @@ use secant::prelude::*;
 
 use crate::script::{Driver, Outcome, Runner};
 use crate::stage;
-use crate::window::{Command, Host, Translucency, apply_appearance, route_key, run_on_show};
+use crate::window::{Command, Host, Translucency, apply_appearance, route_key, run_on_hide, run_on_show};
 use crate::{Backend, Pane, Shell};
 
 const DT: f32 = 1.0 / 60.0;
@@ -55,7 +55,11 @@ impl Panes {
                     let asked = run_on_show(&mut pane.ui, &pane.window, window, dark, pane.material);
                     self.apply(window, asked);
                 }
-                Command::Hide => {}
+                Command::Hide => {
+                    let (dark, pane) = (self.dark[window], &mut self.panes[window]);
+                    let asked = run_on_hide(&mut pane.ui, &pane.window, window, dark, pane.material);
+                    self.apply(window, asked);
+                }
                 // Nor is any of them anywhere.
                 Command::GoHome => {}
             }
