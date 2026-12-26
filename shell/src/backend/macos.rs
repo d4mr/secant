@@ -671,13 +671,16 @@ impl SecantView {
         let stamp = event.timestamp();
         let at = self.convertPoint_fromView(event.locationInWindow(), None);
         let (x, y) = (at.x as f32, at.y as f32);
-        let button = macos_input::button(event.buttonNumber() as i64);
-        let clicks = event.clickCount().clamp(1, 255) as u8;
+        let (button, clicks) = pressed(event, kind);
         let modifiers = macos_input::modifiers(event.modifierFlags().0 as u64);
         let press = move |down: bool| Input::PointerButton { x, y, button, down, clicks, modifiers };
         // Asked before the pane is: `with_pane` holds the app.
         let real = with_app(|app| app.script.is_none()).unwrap_or(false);
         with_pane(self.ivars().index.get(), |pane, _| {
+            // A panel out of sight still has its tracking area.
+            if !pane.up {
+                return false;
+            }
             note_input(pane, stamp);
             if real && button == secant::Button::Primary {
                 match kind {
@@ -731,6 +734,17 @@ impl SecantView {
         // Outside the borrow: these call back into the view.
         apply_commands(index, commands);
         handled.yes()
+    }
+}
+
+/// The button a pointer event is of, and which click in a row it is.
+fn pressed(event: &NSEvent, kind: Pointer) -> (secant::Button, u8) {
+    // `clickCount` throws for an event that is not a button's or a move's:
+    // through a build that aborts on panic, that ends the app as the pointer
+    // leaves the window, and through others the leaving is lost.
+    match kind {
+        Pointer::Leave => (secant::Button::Primary, 1),
+        _ => (macos_input::button(event.buttonNumber() as i64), event.clickCount().clamp(1, 255) as u8),
     }
 }
 
@@ -1555,11 +1569,11 @@ fn confined(app: &MacApp) -> Result<(), String> {
     Ok(())
 }
 
-/// Take every window of the run off screen, now.
 /// Above ordinary and floating windows and the menu bar (24), under menus
 /// (101): `NSStatusWindowLevel`.
 const PANEL_LEVEL: isize = 25;
 
+/// Take every window of the run off screen, now.
 fn hide_all(app: &MacApp) {
     for pane in &app.panes {
         pane.window.orderOut(None);
@@ -2797,6 +2811,27 @@ mod tests {
         assert!(resize[..resize.find("\n}\n").unwrap()].contains("note_input("), "a live resize's steps stamp the log");
         let note = &code[code.find("fn note_input(").unwrap()..];
         assert!(note[..note.find("\n}\n").unwrap()].contains("log.event(at, uptime())"));
+    }
+
+    /// AppKit throws when an exit event is asked for its clicks.
+    #[test]
+    fn a_pointer_that_leaves_is_not_asked_for_its_clicks() {
+        // SAFETY: a plain event, of no window, tracking area or user data.
+        let left = unsafe {
+            NSEvent::enterExitEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_trackingNumber_userData(
+                NSEventType::MouseExited,
+                NSPoint::new(1.0, 2.0),
+                NSEventModifierFlags(0),
+                0.0,
+                0,
+                None,
+                0,
+                0,
+                std::ptr::null_mut(),
+            )
+        }
+        .expect("an exit event");
+        assert_eq!(pressed(&left, Pointer::Leave), (secant::Button::Primary, 1));
     }
 
     #[test]
