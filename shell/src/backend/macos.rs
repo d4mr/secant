@@ -1865,6 +1865,11 @@ fn open_window(
             }
         }
     }
+    if spec.homing {
+        // The system would move it by its title bar, transparent or not,
+        // with no thought of home.
+        window.setMovable(false);
+    }
     if let Some((w, h)) = spec.min_size {
         window.setContentMinSize(NSSize::new(w, h));
     }
