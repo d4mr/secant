@@ -646,3 +646,252 @@ fn a_role_on_bare_text_reaches_the_tree() {
     let roles: Vec<String> = ui.tree_json()["nodes"].as_array().unwrap().iter().filter_map(|n| n["role"].as_str().map(str::to_string)).collect();
     assert!(roles.contains(&"link".to_string()), "{roles:?}");
 }
+
+/// Every character of a field, where a reader's cursor would be drawn, is
+/// where the field itself says that character is: wrapped, right-to-left,
+/// both on one line, scrolled, and in a scaled part of the surface.
+#[test]
+fn a_readers_cursor_stands_on_the_character() {
+    let long = "supercalifragilistic ".repeat(30);
+    let cases = [
+        "one line",
+        "The quick brown fox jumps over the lazy dog, twice\n\nand once more\n",
+        "\u{5e9}\u{5dc}\u{5d5}\u{5dd} \u{5e2}\u{5d5}\u{5dc}\u{5dd}",
+        "abc \u{5e9}\u{5dc}\u{5d5}\u{5dd} def \u{5e2}\u{5d5}\u{5dc}\u{5dd} (12) ghi and enough to wrap it",
+        "fi ffl e\u{301} \u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467} end",
+        long.as_str(),
+    ];
+    for multiline in [false, true] {
+        for scale in [1.0, 0.5] {
+            for text in cases {
+                if !multiline && text.contains('\n') {
+                    continue;
+                }
+                let given = text.to_string();
+                let mut ui = Ui::new(theme(), move |cx| {
+                    let words = cx.state("words", || given.clone());
+                    let field = field(words).key("words").width(180.0).padding(7.0).font_size(15.0);
+                    let field = if multiline { field.multiline().height(60.0) } else { field };
+                    column().padding(20.0).scale(scale).child(field)
+                });
+                ui.settle(W, H, DT, 50);
+                assert!(ui.focus_first());
+                ui.settle(W, H, DT, 50);
+                ui.input(Input::KeyDown { key: Key::Right, modifiers: Modifiers::NONE, repeat: false });
+                ui.settle(W, H, DT, 200);
+                let mut bridge = Bridge::new();
+                let reader = Reader::new(bridge.update(&ui).expect("a tree"));
+                let node = reader.consumer(reader.focus);
+                assert_eq!(node.document_range().text(), text);
+                let mut at = node.document_start();
+                let (mut unit, mut seen) = (0, 0);
+                while !at.biased_to_start().is_document_end() {
+                    let next = at.forward_to_character_end();
+                    let mut range = at.to_degenerate_range();
+                    range.set_end(next);
+                    let character = range.text();
+                    let units = character.encode_utf16().count();
+                    if character != "\n" {
+                        let boxes = range.bounding_boxes();
+                        assert_eq!(boxes.len(), 1, "{character:?} of {text:?}");
+                        let want = ui.focused_field_rects_utf16(unit, units);
+                        let near = |a: f64, b: f32| (a - b as f64).abs() < 0.05;
+                        assert!(
+                            want.iter().any(|w| near(boxes[0].x0, w[0]) && near(boxes[0].y0, w[1]) && near(boxes[0].x1, w[0] + w[2]) && near(boxes[0].y1, w[1] + w[3])),
+                            "{character:?} at {unit} of {text:?} (multiline {multiline}, scale {scale}): {:?}, the field has {want:?}",
+                            boxes[0],
+                        );
+                        seen += 1;
+                    }
+                    unit += units;
+                    at = next;
+                }
+                assert!(seen >= 8, "{text:?}");
+                // The words are the field's own (Option and an arrow key).
+                assert!(reader.children(reader.focus).iter().any(|&run| !reader.node(run).word_starts().is_empty()));
+            }
+        }
+    }
+}
+
+/// A position the reader hands back selects the same characters, in text
+/// that wraps, in a line longer than AccessKit counts, and behind bullets.
+#[test]
+fn a_selection_from_a_reader_lands_on_its_characters() {
+    #[derive(Clone, Default)]
+    struct Typed(String);
+    let mut ui = Ui::new(theme(), |cx| {
+        let long = cx.state("long", || "0123456789".repeat(60));
+        let secret = cx.state("secret", || String::from("p\u{e4}ssw\u{f6}rd"));
+        column().child(field(long).label("Long").width(200.0)).child(
+            field(secret).label("Secret").secure().width(200.0).on_edit(|act, text| {
+                let text = text.to_string();
+                act.update::<Typed>(|t| t.0 = text)
+            }),
+        )
+    });
+    ui.provide(Typed::default());
+    ui.settle(W, H, DT, 50);
+    let mut bridge = Bridge::new();
+    let mut reader = Reader::new(bridge.update(&ui).expect("a tree"));
+    let long = reader.named("Long");
+    let runs = reader.children(long);
+    assert_eq!(runs.iter().map(|&id| reader.node(id).character_lengths().len()).collect::<Vec<_>>(), [255, 255, 90]);
+    assert_eq!(reader.node(runs[0]).next_on_line(), Some(runs[1]));
+    assert_eq!(reader.node(runs[1]).previous_on_line(), Some(runs[0]));
+    let selection = TextSelection { anchor: TextPosition { node: runs[0], character_index: 253 }, focus: TextPosition { node: runs[1], character_index: 4 } };
+    let ask = request(long, Action::SetTextSelection, Some(ActionData::SetTextSelection(selection)));
+    assert!(bridge.act(&mut ui, &ask).yes());
+    ui.settle(W, H, DT, 200);
+    assert_eq!(ui.focused_field_selection_utf16(), Some((253, 6)));
+    let secret = reader.named("Secret");
+    let run = reader.children(secret)[0];
+    let selection = TextSelection { anchor: TextPosition { node: run, character_index: 2 }, focus: TextPosition { node: run, character_index: 6 } };
+    let ask = request(secret, Action::SetTextSelection, Some(ActionData::SetTextSelection(selection)));
+    assert!(bridge.act(&mut ui, &ask).yes());
+    ui.settle(W, H, DT, 200);
+    ui.input(Input::Commit { text: "x".into() });
+    ui.settle(W, H, DT, 200);
+    reader.apply(bridge.update(&ui).expect("typed"));
+    assert_eq!(reader.consumer(secret).value().unwrap_or_default().chars().count(), 5, "pä, x, rd");
+    assert_eq!(ui.read::<Typed>().0, "p\u{e4}xrd");
+}
+
+/// Headings carry their level, a slider its value and its steps, and an
+/// element its other actions, each doing what its handler does.
+#[test]
+fn headings_sliders_and_actions() {
+    #[derive(Clone, Default)]
+    struct Said(Vec<String>);
+    let mut ui = Ui::new(theme(), |cx| {
+        let level = cx.state("level", || 0.5f64);
+        let now = level.get(cx);
+        column()
+            .child(text("Library").heading(1))
+            .child(row().heading(2).child(text("Recent")).child(text("today")))
+            .child(
+                el().key("volume").size(100.0, 20.0).focusable().label("Volume").range(now, 0.0, 1.0).value(format!("{:.0}%", now * 100.0)).on_adjust(
+                    move |act, adjust| {
+                        level.set(act, match adjust {
+                            Adjust::Increment => (now + 0.1).min(1.0),
+                            Adjust::Decrement => (now - 0.1).max(0.0),
+                            Adjust::To(value) => value,
+                        })
+                    },
+                ),
+            )
+            .child(
+                el().size(100.0, 20.0)
+                    .role(Role::Tab)
+                    .label("Wikipedia")
+                    .on_press(|_| {})
+                    .action("Close tab", |act| act.update::<Said>(|s| s.0.push("close".into())))
+                    .action("Pin tab", |act| act.update::<Said>(|s| s.0.push("pin".into())))
+                    .on_context_menu(|act, p| act.update::<Said>(|s| s.0.push(format!("menu {} {}", p.x, p.local.0)))),
+            )
+            .child(el().size(100.0, 20.0).label("Off").on_adjust(|_, _| panic!("disabled")).action("No", |_| panic!("disabled")).disabled(true))
+    });
+    ui.provide(Said::default());
+    ui.settle(W, H, DT, 50);
+    let mut bridge = Bridge::new();
+    let mut reader = Reader::new(bridge.update(&ui).expect("a tree"));
+    let (title, part) = (reader.named("Library"), reader.named("Recent today"));
+    assert_eq!((reader.node(title).role(), reader.node(title).level()), (Kind::Heading, Some(1)));
+    assert_eq!((reader.node(part).role(), reader.node(part).level()), (Kind::Heading, Some(2)));
+    assert_eq!(reader.node(title).value(), None, "its words are its name, not read twice");
+    let volume = reader.named("Volume");
+    assert_eq!(reader.node(volume).role(), Kind::Slider);
+    assert_eq!((reader.node(volume).value(), reader.node(volume).numeric_value()), (Some("50%"), Some(0.5)));
+    let mut now = |ui: &mut Ui, bridge: &mut Bridge| {
+        ui.settle(W, H, DT, 200);
+        reader.apply(bridge.update(ui).expect("the value moved"));
+        reader.node(volume).numeric_value().map(|v| (v * 100.0).round())
+    };
+    assert!(bridge.act(&mut ui, &request(volume, Action::Increment, None)).yes());
+    assert_eq!(now(&mut ui, &mut bridge), Some(60.0));
+    assert!(bridge.act(&mut ui, &request(volume, Action::Decrement, None)).yes());
+    assert_eq!(now(&mut ui, &mut bridge), Some(50.0));
+    assert!(bridge.act(&mut ui, &request(volume, Action::SetValue, Some(ActionData::NumericValue(7.0)))).yes());
+    assert_eq!(now(&mut ui, &mut bridge), Some(100.0), "kept inside its range");
+    // The arrow keys do the same with focus on it.
+    assert!(bridge.act(&mut ui, &request(volume, Action::Focus, None)).yes());
+    assert_eq!(now(&mut ui, &mut bridge), Some(100.0));
+    assert!(ui.input(Input::KeyDown { key: Key::Left, modifiers: Modifiers::NONE, repeat: false }).yes());
+    assert_eq!(now(&mut ui, &mut bridge), Some(90.0));
+
+    let tab = reader.named("Wikipedia");
+    let names: Vec<String> = reader.node(tab).custom_actions().iter().map(|a| a.description.to_string()).collect();
+    assert_eq!(names, ["Close tab", "Pin tab"]);
+    assert!(bridge.act(&mut ui, &request(tab, Action::CustomAction, Some(ActionData::CustomAction(1)))).yes());
+    assert!(bridge.act(&mut ui, &request(tab, Action::CustomAction, Some(ActionData::CustomAction(0)))).yes());
+    assert!(!bridge.act(&mut ui, &request(tab, Action::CustomAction, Some(ActionData::CustomAction(2)))).yes());
+    assert!(bridge.act(&mut ui, &request(tab, Action::ShowContextMenu, None)).yes());
+    ui.frame(W, H, DT);
+    let bounds = reader.node(tab).bounds().unwrap();
+    let middle = (bounds.x0 + bounds.x1) / 2.0;
+    assert_eq!(ui.read::<Said>().0, ["pin", "close", &format!("menu {middle} 50")]);
+    let off = reader.named("Off");
+    for (action, data) in [(Action::Increment, None), (Action::CustomAction, Some(ActionData::CustomAction(0)))] {
+        assert!(!reader.node(off).supports_action(action));
+        assert!(!bridge.act(&mut ui, &request(off, action, data)).yes());
+    }
+}
+
+/// What a handler announces reaches the reader once, as a live node of its
+/// own that the next update takes away.
+#[test]
+fn announcements_are_said_once() {
+    let mut ui = Ui::new(theme(), |_| {
+        column()
+            .child(el().size(80.0, 30.0).label("Copy").on_press(|act| {
+                act.announce("Copied");
+                act.announce_now("Disk full");
+            }))
+            .child(el().role(Role::Status).child(text("3 results")))
+    });
+    ui.settle(W, H, DT, 20);
+    let mut bridge = Bridge::new();
+    let mut reader = Reader::new(bridge.update(&ui).expect("a tree"));
+    assert!(!ui.animating());
+    let copy = reader.named("Copy");
+    assert!(bridge.act(&mut ui, &request(copy, Action::Click, None)).yes());
+    ui.frame(W, H, DT);
+    let said: Vec<(String, bool)> = ui.announcements().iter().map(|a| (a.text.clone(), a.urgent)).collect();
+    assert_eq!(said, [("Copied".to_string(), false), ("Disk full".to_string(), true)]);
+    reader.apply(bridge.update(&ui).expect("news"));
+    use accesskit::Live;
+    // What a platform adapter needs to say it: a value, and a live setting.
+    for (words, live) in [("Copied", Live::Polite), ("Disk full", Live::Assertive), ("3 results", Live::Polite)] {
+        let node = reader.consumer(reader.named(words));
+        assert_eq!((node.value().as_deref(), node.live()), (Some(words), live));
+    }
+    assert!(ui.animating(), "a frame more, to take them away");
+    ui.frame(W, H, DT);
+    assert!(ui.announcements().is_empty());
+    reader.apply(bridge.update(&ui).expect("taken away"));
+    assert!(!reader.has_named("Copied") && !reader.has_named("Disk full"));
+    assert!(!ui.animating());
+    assert!(bridge.update(&ui).is_none());
+}
+
+/// A terminal that says where its cells are gets its characters placed,
+/// wide ones two cells wide.
+#[test]
+fn a_terminals_characters_stand_in_its_cells() {
+    use secant::a11y::TextCells;
+    let screen = "a\u{6f22}b\nno";
+    let mut ui = Ui::new(theme(), move |_| {
+        let cells = TextCells { origin: [4.0, 6.0], line: 16.0, widths: vec![8.0, 16.0, 8.0, 0.0, 8.0, 8.0] };
+        el().size(300.0, 100.0).focusable().role(Role::Terminal).label("Terminal").value(screen).a11y_caret(5).a11y_cells(cells)
+    });
+    ui.settle(W, H, DT, 20);
+    let mut bridge = Bridge::new();
+    let reader = Reader::new(bridge.update(&ui).expect("a tree"));
+    let term = reader.named("Terminal");
+    let from = reader.node(term).bounds().unwrap();
+    let runs = reader.children(term);
+    assert_eq!(reader.node(runs[0]).character_positions(), Some(&[0.0, 8.0, 24.0, 32.0][..]));
+    assert_eq!(reader.node(runs[0]).character_widths(), Some(&[8.0, 16.0, 8.0, 0.0][..]));
+    let second = reader.node(runs[1]).bounds().unwrap();
+    assert_eq!((second.x0 - from.x0, second.y0 - from.y0, second.width(), second.height()), (4.0, 22.0, 16.0, 16.0));
+}

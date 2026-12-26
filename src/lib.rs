@@ -39,12 +39,14 @@
 pub mod a11y;
 mod clock;
 pub mod color;
+pub mod device;
 pub mod drag;
 pub mod layer;
 pub mod vector;
 pub mod list;
 mod el;
 mod field;
+pub mod gesture;
 mod focus;
 #[cfg(any(doc, doctest))]
 pub mod guide;
@@ -57,6 +59,8 @@ mod gpu_shaders;
 #[cfg(feature = "gpu")]
 #[doc(hidden)]
 pub mod damage;
+#[cfg(all(unix, feature = "hot-reload"))]
+mod hot;
 mod image;
 mod input;
 mod look;
@@ -67,19 +71,29 @@ pub mod pixel;
 mod pointer;
 pub mod scene;
 mod layout_tree;
+pub mod live;
 mod scroll;
 mod store;
 mod task;
 pub mod text;
 pub mod theme;
+mod touch;
 mod ui;
 mod waker;
 
-pub use el::{Align, El, Id, Justify, MenuPress, Role, column, each, el, field, icon, image, rich_text, row, stack, text, texture};
+pub use field::spell::{Misspelling, Speller};
+pub use field::composing::Fillable;
+pub use field::host::SelectedBox;
+pub use field::ComposeStyle;
+pub use gesture::{Gesture, GesturePhase, Pan, PanAxis, Pinch, ScreenEdge, ScrollMotion, Snap};
+pub use live::{Drive, Driver, Live, Prop};
+pub use a11y::Announcement;
+pub use el::{Adjust, Align, El, Id, Justify, MenuPress, Role, column, each, el, field, icon, image, rich_text, row, stack, text, texture};
 pub use image::{Bitmap, ExternalTexture};
 pub use pointer::{Button, Pointer, Report, ScrollDelta, TextInput};
+pub use device::{Capitals, FieldContent, Haptic, Keyboard, KeyboardDismiss, Preferences, Reserved, ReservedKind, ReturnKey, TextKind, TextTraits};
 pub use drag::{DragSource, Ghost, Sorting, reorder};
-pub use input::{Clipboard, Cursor, Handled, Input, Key, KeyPress, Modifiers, ScrollPhase};
+pub use input::{Clipboard, Cursor, Handled, Input, Key, KeyPress, Modifiers, ScrollPhase, Touch, TouchClaim, TouchPhase};
 pub use scroll::{ScrollEdge, ScrollEdges, ScrollState};
 pub use store::{Act, Cx, Model, ModelHandle, Models, Reads, State, Target, Writes};
 pub use task::{Cancel, Task, TaskState};
@@ -91,15 +105,18 @@ pub use serde_json;
 
 pub mod prelude {
     pub use crate::color::{Oklch, Seed};
+    pub use crate::device::{Capitals, FieldContent, Haptic, Keyboard, KeyboardDismiss, ReturnKey, TextKind};
+    pub use crate::gesture::{Gesture, GesturePhase, Pan, PanAxis, Pinch, ScreenEdge, ScrollMotion, Snap};
     pub use crate::layer::{Along, Place, Side};
+    pub use crate::live::{Drive, Driver, Live, Prop};
     pub use crate::vector::{Icon, Path};
     pub use crate::motion::{self, Cycle, Spring};
     pub use crate::paint::{Backdrop, BorderPlace, Falloff, Fill, Fit, Gradient, Interpolation, OpacityMask, Shadow};
-    pub use crate::text::{Font, LineStyle, Span, TextAlign};
+    pub use crate::text::{Cut, Font, LineStyle, Span, TextAlign};
     pub use crate::theme::{Appearance, Ink, Paint, ThemeSpec, Tok};
     pub use crate::{
-        Act, Align, Bitmap, Button, Cursor, Cx, El, ExternalTexture, Handled, Input, Justify, Key, KeyPress, MenuPress, Modifiers,
-        ModelHandle, Models, Pointer, Role, ScrollDelta, ScrollEdge, ScrollEdges, ScrollPhase, ScrollState, State, Target, Task, TaskState, TextInput, Ui, column, each, el, field,
+        Act, Adjust, Align, Bitmap, Button, Cursor, Cx, El, ExternalTexture, Handled, Input, Justify, Key, KeyPress, MenuPress, Modifiers,
+        ModelHandle, Models, Pointer, Role, ScrollDelta, ScrollEdge, ScrollEdges, ScrollPhase, ScrollState, State, Target, Task, TaskState, TextInput, Touch, TouchPhase, Ui, column, each, el, field,
         icon, image, rich_text, row, stack, text, texture,
     };
 }

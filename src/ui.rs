@@ -35,7 +35,7 @@ use crate::scene::{Affine, Clip, Layer, Picture, Prim, Quad, Scene, Text, Textur
 use crate::scroll::{Axis, Scroller};
 use crate::store::{Act, Cx, Model, Request, Store};
 use crate::layout_tree::{LayoutTree, Leaf, Measure};
-use crate::text::{ShapedText, TextStyle, TextSystem};
+use crate::text::{ShapeSpan, ShapedText, TextStyle, TextSystem, bolder};
 use crate::theme::{Ink, Paint, Resolved, Theme, ThemeSpec, Under};
 
 /// One element after build and layout. Retained between frames.
@@ -44,6 +44,9 @@ pub(crate) struct Node {
     pub(crate) parent: Option<usize>,
     /// One past this node's last descendant: its subtree is `index..end`.
     pub(crate) end: usize,
+    /// Its place among its siblings as written, if a `z` draws them in
+    /// another order.
+    pub(crate) written: usize,
     /// Layout target, absolute, before any scrolling.
     pub(crate) rect: [f32; 4],
     /// Left, top, right, bottom.
@@ -62,7 +65,7 @@ pub(crate) struct Node {
     pub(crate) expanded: Option<bool>,
     focus_ring: bool,
     /// Its own theme (`.theme(..)`), for its subtree.
-    theme: Option<Rc<Theme>>,
+    pub(crate) theme: Option<Rc<Theme>>,
     picture: Option<PictureSpec>,
     vector: Option<crate::vector::Icon>,
     role: Option<Role>,
@@ -81,6 +84,8 @@ pub(crate) struct Node {
     lands: bool,
     on_hover: Option<HoverHandler>,
     pub(crate) spring: Option<Spring>,
+    paint_spring: Option<Spring>,
+    pub(crate) bound: Option<Box<crate::live::Bound>>,
     pub(crate) look_only: bool,
     cycle: Option<(crate::motion::Cycle, f64)>,
     text: Option<NodeText>,
@@ -153,7 +158,12 @@ struct Lifted {
     scope: Rc<str>,
     owner: usize,
     pass_through: bool,
+    mirrored: bool,
 }
+
+#[cfg(feature = "inspector")]
+#[path = "inspect.rs"]
+mod inspect;
 
 struct NodeText {
     content: String,
@@ -176,6 +186,7 @@ impl Node {
             path: String::new(),
             parent: None,
             end: 0,
+            written: 0,
             rect: [0.0; 4],
             padding: [0.0; 4],
             look: Look::default(),
@@ -207,6 +218,8 @@ impl Node {
             lands: false,
             on_hover: None,
             spring: None,
+            paint_spring: None,
+            bound: None,
             look_only: false,
             cycle: None,
             text: None,
@@ -260,10 +273,12 @@ pub(crate) struct NodeField {
     pub(crate) value: u64,
     pub(crate) placeholder: String,
     pub(crate) placeholder_shaped: Rc<ShapedText>,
+    pub(crate) placeholder_ink: Paint,
     pub(crate) multiline: bool,
     pub(crate) style: TextStyle,
     pub(crate) on_submit: Option<PressHandler>,
     pub(crate) on_edit: Option<Rc<dyn Fn(&mut crate::store::Act, &str)>>,
+    pub(crate) spans: Option<crate::field::spans::SpansOf>,
     pub(crate) options: crate::el::FieldOptions,
 }
 
@@ -308,6 +323,8 @@ pub(crate) enum Queued {
     Chain(Vec<(PointerHandler, Pointer)>),
     Drop(crate::drag::DropHandler, Rc<dyn std::any::Any>, Pointer),
     Reorder(crate::drag::ReorderHandler, usize, usize),
+    /// A step of an adjustable element, and whether a key asked for it.
+    Adjust(crate::el::AdjustHandler, crate::el::Adjust, bool),
 }
 
 /// Handlers waiting to run, each with the modifiers held during the input
@@ -338,6 +355,7 @@ impl HandlerQueue {
 pub(crate) struct Painted {
     /// Layout space: before this node's transform (see `xf`).
     pub(crate) rect: [f32; 4],
+    radii: [f32; 4],
     fill: Resolved,
     opacity: f32,
     /// The resolved text color, for text nodes.
@@ -356,6 +374,9 @@ pub(crate) struct Painted {
     /// From layout space to the target, for this node and its children.
     xf: Affine,
     inverse: Affine,
+    /// Live values have it (or something around it) out of sight: nothing
+    /// lands on it.
+    pub(crate) unreachable: bool,
 }
 
 impl Painted {
@@ -367,6 +388,11 @@ impl Painted {
     /// Its box on the target: transforms (its ancestors' too) applied.
     pub(crate) fn on_screen(&self) -> [f32; 4] {
         self.xf.bounds(self.rect)
+    }
+
+    /// A box in this node's layout space, on the target.
+    pub(crate) fn to_surface(&self, rect: [f32; 4]) -> [f32; 4] {
+        self.xf.bounds(rect)
     }
 
     /// A target-space point in this node's layout space.
@@ -390,6 +416,36 @@ struct LaidOut {
     shift: (f32, f32),
     xf: Affine,
     inverse: Affine,
+    unreachable: bool,
+    /// The transform around it, without its own.
+    outer: Affine,
+}
+
+/// Closer than this to its source, a shared element is there.
+const HERO_AT: f32 = 0.0005;
+
+/// A shared element between two places.
+struct HeroPlace {
+    to: usize,
+    from: Option<usize>,
+    along: f32,
+    start: [f32; 4],
+    end: [f32; 4],
+}
+
+impl HeroPlace {
+    /// Its transform, box and corner radius now. It keeps the width layout
+    /// gave it and scales as a whole, so what is inside keeps its layout;
+    /// the height is what that scale leaves of the box between the two.
+    fn place(&self, outer: Affine, rect: [f32; 4], from_radius: f32, to_radius: f32) -> (Affine, [f32; 4], f32) {
+        let mix = |a: f32, b: f32| a + (b - a) * self.along;
+        let on_screen = std::array::from_fn(|i| mix(self.start[i], self.end[i]));
+        let [x, y, w, h] = outer.inverse().bounds(on_screen);
+        let scale = (w / rect[2].max(1e-3)).max(1e-4);
+        let own = Affine::about([rect[0], rect[1]], [x - rect[0], y - rect[1]], [scale; 2], 0.0);
+        let radius = mix(from_radius, to_radius).max(0.0) / (scale * outer.scale_factor()).max(1e-4);
+        (outer.then(&own), [rect[0], rect[1], rect[2], (h / scale).max(0.0)], radius)
+    }
 }
 
 impl LaidOut {
@@ -542,7 +598,7 @@ pub struct Ui {
     held_back: std::collections::HashSet<String>,
     pub(crate) queue: HandlerQueue,
     scene: Scene,
-    size: (f32, f32),
+    pub(crate) size: (f32, f32),
     rounding: Rounding,
     pub(crate) pointer: Option<(f32, f32)>,
     times: FrameTimes,
@@ -577,6 +633,13 @@ pub struct Ui {
     /// inside a `keeps_focus_inside`: where focus goes on if it leaves.
     pub(crate) stops: Vec<String>,
     pub(crate) editors: HashMap<String, FieldEditor>,
+    /// What the scroll containers last made room for, and which field.
+    pub(crate) roomed: Option<crate::field::room::Roomed>,
+    pub(crate) roomed_for: Option<String>,
+    pub(crate) speller: Option<Box<dyn crate::Speller>>,
+    /// What an input method is composing in an `.on_text` element: its path
+    /// and the text.
+    pub(crate) composed: Option<(String, String)>,
     /// The field a pointer drag is selecting in.
     pub(crate) drag: Option<String>,
     /// Click count, time and place of the last pointer press.
@@ -597,7 +660,7 @@ pub struct Ui {
     backdrop_under: Option<[f32; 3]>,
     /// Pointer input since the last frame: hover and press restyles need a
     /// repaint even when nothing else moves.
-    repaint: bool,
+    pub(crate) repaint: bool,
     /// Paths from the element a press landed on out to the root, while a
     /// button is held, and which button.
     press_chain: Vec<String>,
@@ -609,14 +672,18 @@ pub struct Ui {
     field_down: bool,
     /// The last menu press's answer, for its release.
     menu_down: Option<crate::el::MenuPress>,
-    held: Option<Button>,
+    pub(crate) held: Option<Button>,
     /// The element holding the pointer (`.capture()`), while a button is held.
     captured: Option<String>,
     modifiers: Modifiers,
     reports: Vec<Report>,
+    /// What the last frame's handlers asked to be read out, and how many
+    /// came before.
+    said: Vec<crate::a11y::Announcement>,
+    said_before: u64,
     report_hook: Option<ReportHook>,
     /// A press that may become a drag, or the drag it became.
-    dnd: Option<Dnd>,
+    pub(crate) dnd: Option<Dnd>,
     /// The scene before the last frame's, kept to compare and to paint into
     /// (no allocation per frame).
     previous: Scene,
@@ -654,6 +721,10 @@ pub struct Ui {
     symbols_epoch: u64,
     nodes_built: u64,
     nodes_kept: u64,
+    /// Fingers on the glass and what they are doing.
+    pub(crate) touches: crate::touch::Touches,
+    #[cfg(feature = "inspector")]
+    dev: inspect::Dev,
 }
 
 /// Per-frame working memory, kept so frames allocate nothing per element.
@@ -732,6 +803,9 @@ impl Ui {
         let mut store = Store::default();
         store.dirty = true;
         Ui {
+            #[cfg(all(unix, feature = "hot-reload"))]
+            root: crate::hot::root(root),
+            #[cfg(not(all(unix, feature = "hot-reload")))]
             root: Box::new(root),
             store,
             text: TextSystem::default(),
@@ -766,6 +840,10 @@ impl Ui {
             focus_visible: false,
             stops: Vec::new(),
             editors: HashMap::new(),
+            roomed: None,
+            roomed_for: None,
+            speller: None,
+            composed: None,
             drag: None,
             clicks: (0, f64::NEG_INFINITY, (0.0, 0.0)),
             handled_keys: HashSet::new(),
@@ -782,6 +860,8 @@ impl Ui {
             captured: None,
             modifiers: Modifiers::NONE,
             reports: Vec::new(),
+            said: Vec::new(),
+            said_before: 0,
             report_hook: None,
             dnd: None,
             previous: Scene::default(),
@@ -803,7 +883,28 @@ impl Ui {
             symbols_epoch: crate::text::symbols_epoch(),
             nodes_built: 0,
             nodes_kept: 0,
+            touches: Default::default(),
+            #[cfg(feature = "inspector")]
+            dev: Default::default(),
         }
+    }
+
+    /// Forget what the last build made with code that is replaced: the nodes
+    /// kept for memoized views, and, when a type changed, a drag that may
+    /// carry one.
+    #[cfg(all(unix, feature = "hot-reload"))]
+    pub(crate) fn forget_built(&mut self, retyped: bool) {
+        self.memo_nodes.clear();
+        self.store.dirty = true;
+        if retyped {
+            (self.dnd, self.landing) = (None, None);
+            (self.store.drag, self.store.dragged, self.store.landing_source) = (None, None, None);
+        }
+    }
+
+    #[cfg(all(unix, feature = "hot-reload"))]
+    pub(crate) fn repaint_all(&mut self) {
+        self.repaint = true;
     }
 
     /// Whether a reused memoized view keeps its nodes from the build before
@@ -913,6 +1014,16 @@ impl Ui {
         }
     }
 
+    /// Whether this UI's window has the keyboard (AppKit's key window).
+    /// While it has not, the focused field shows no caret and its blink asks
+    /// for no frames; views read it with [`Cx::window_active`].
+    pub fn set_window_active(&mut self, active: bool) {
+        if std::mem::replace(&mut self.store.window_inactive, !active) == active {
+            self.store.dirty = true;
+            self.store.changed.insert(crate::store::Dep::Window);
+        }
+    }
+
     /// Replace the shared model `T`. The usual way for a host to push facts in.
     pub fn provide<T: Model>(&mut self, value: T) {
         self.store.set_model(value);
@@ -954,6 +1065,13 @@ impl Ui {
         }
     }
 
+    /// Forget the shaped text kept for what may show again: when the system
+    /// runs out of memory. Nothing on screen changes; the surface has more
+    /// to give ([`Surface::release`](crate::gpu::Surface::release)).
+    pub fn release_memory(&mut self) {
+        self.text.drop_spares();
+    }
+
     /// Whether motion is reduced ([`Ui::set_reduced_motion`]).
     pub fn reduced_motion(&self) -> bool {
         self.store.reduced_motion
@@ -975,8 +1093,10 @@ impl Ui {
             || self.store.frame_wanted
             || self.store.models_moved()
             || !self.store.requests.is_empty()
+            || !self.store.announce.is_empty()
             || self.store.waker.pending()
             || self.store.tasks.woken()
+            || self.store.lives.awake()
     }
 
     /// A [`Waker`](crate::Waker): another thread calls `wake()` and the host
@@ -1002,7 +1122,7 @@ impl Ui {
             return Some(0.0);
         }
         let editor = self.focused.as_ref().and_then(|path| self.editors.get(path));
-        let caret = editor.and_then(|editor| editor.caret_shown().then(|| BLINK_HALF - editor.blink % BLINK_HALF));
+        let caret = editor.filter(|_| !self.store.device.native_caret && !self.store.window_inactive).and_then(|editor| editor.caret_shown().then(|| BLINK_HALF - editor.blink % BLINK_HALF));
         // A tooltip waiting for the pointer to rest long enough.
         let tip = self
             .tip
@@ -1012,7 +1132,7 @@ impl Ui {
         // The next handler waiting for its time.
         let timer = self.store.timers.iter().map(|t| (t.due - self.time).max(0.0) as f32).min_by(f32::total_cmp);
         let hold = self.hold.as_ref().map(|hold| hold.start.map_or(0.0, |t| (t + hold.delay - self.time).max(0.0) as f32));
-        [caret, tip, timer, hold, self.bars_fade_in(), self.unseen.then_some(UNSEEN_STEP)].into_iter().flatten().min_by(f32::total_cmp)
+        [caret, tip, timer, hold, self.touch_wake(), self.bars_fade_in(), self.unseen.then_some(UNSEEN_STEP)].into_iter().flatten().min_by(f32::total_cmp)
     }
 
     /// Show or hide the tooltip for where the pointer is now.
@@ -1105,6 +1225,12 @@ impl Ui {
     /// passes the key or scroll to the page, or the click to what is under a
     /// `.cut()`).
     pub fn input(&mut self, input: Input) -> Handled {
+        #[cfg(all(unix, feature = "hot-reload"))]
+        self.apply_patches();
+        #[cfg(feature = "inspector")]
+        if self.dev_input(&input) {
+            return Handled::Yes;
+        }
         if matches!(
             input,
             Input::PointerMove { .. }
@@ -1112,6 +1238,7 @@ impl Ui {
                 | Input::PointerUp { .. }
                 | Input::PointerButton { .. }
                 | Input::PointerLeave
+                | Input::Touch(_)
         ) {
             self.repaint = true;
         }
@@ -1189,6 +1316,7 @@ impl Ui {
             }
             Input::Compose { text, selection } => self.compose(&text, selection),
             Input::Commit { text } => self.commit(&text),
+            Input::Touch(touch) => self.touch(touch),
         }
     }
 
@@ -1283,7 +1411,7 @@ impl Ui {
 
     /// What a primary press on `chain` would drag, if it moves far enough.
     /// A sort's axis is 0 along x, 1 along y, or [`GRID`].
-    fn drag_candidate(&self, chain: &[usize], x: f32, y: f32) -> Option<Dnd> {
+    pub(crate) fn drag_candidate(&self, chain: &[usize], x: f32, y: f32) -> Option<Dnd> {
         for &i in chain {
             let node = &self.nodes[i];
             let kind = if let Some(drag) = &node.pointer.drag {
@@ -1332,7 +1460,7 @@ impl Ui {
                 return false;
             }
             let (dx, dy) = (x - dnd.start.0, y - dnd.start.1);
-            if dx * dx + dy * dy < crate::drag::THRESHOLD * crate::drag::THRESHOLD {
+            if !self.touches.lifting && dx * dx + dy * dy < crate::drag::THRESHOLD * crate::drag::THRESHOLD {
                 return false;
             }
             // It is a drag now: the press will not press or click.
@@ -1634,7 +1762,7 @@ impl Ui {
         self.bubble(&chain, |p| p.moved.clone(), Pointer { x, y, local: (0.0, 0.0), button, clicks: 0, modifiers });
     }
 
-    fn pointer_button(&mut self, x: f32, y: f32, button: Button, down: bool, clicks: u8, modifiers: Modifiers) -> Handled {
+    pub(crate) fn pointer_button(&mut self, x: f32, y: f32, button: Button, down: bool, clicks: u8, modifiers: Modifiers) -> Handled {
         if !(x.is_finite() && y.is_finite()) {
             return Handled::No;
         }
@@ -1642,7 +1770,7 @@ impl Ui {
         // Handlers from earlier events run first, so what they changed (a
         // capture asked for, a menu opened) is in place for this one.
         self.pointer = Some((x, y));
-        if button == Button::Primary {
+        if button == Button::Primary && !self.touches.by_finger {
             if down && !modifiers.ctrl {
                 if self.bar_press(x, y) {
                     return Handled::Yes;
@@ -1696,7 +1824,13 @@ impl Ui {
                 None => chain,
             };
             self.down_taken = taker.is_some();
+            // Pressed where an `.on_text` element composes: the text is taken
+            // as it stands before the press is answered.
+            if let Some((path, _)) = self.composed.clone().filter(|(path, _)| chain.iter().any(|&i| self.nodes[i].path == *path)) {
+                self.finish_text(&path);
+            }
             self.bubble(&chain, |p| p.down.clone(), Pointer { x, y, local: (0.0, 0.0), button, clicks, modifiers });
+            self.store.misspelling = context.then(|| self.misspelling_at(x, y)).flatten();
             if context {
                 self.bubble(&chain, |p| p.context.clone(), Pointer { x, y, local: (0.0, 0.0), button, clicks, modifiers });
             }
@@ -1773,6 +1907,29 @@ impl Ui {
             Some(crate::el::MenuPress::TakenDown | crate::el::MenuPress::Through) => Handled::No,
             _ => answer,
         }
+    }
+
+    /// Forget the press in progress without completing it: a touch the
+    /// system took away, or one that became a scroll or a gesture. Whoever
+    /// heard it go down hears `on_release`, never `on_click` or `on_press`.
+    pub(crate) fn cancel_press(&mut self) {
+        if self.dnd.as_ref().is_some_and(|dnd| dnd.active) {
+            self.end_drag(None);
+        }
+        self.dnd = None;
+        self.hold = None;
+        self.drag = None;
+        self.bar_drag = None;
+        self.pressed = None;
+        self.captured = None;
+        self.menu_down = None;
+        self.down_taken = false;
+        self.field_down = false;
+        let chain: Vec<usize> = std::mem::take(&mut self.press_chain).iter().filter_map(|p| self.index_of(p)).collect();
+        if let (Some(button), Some((x, y))) = (self.held.take(), self.pointer) {
+            self.bubble(&chain, |p| p.release.clone(), Pointer { x, y, local: (0.0, 0.0), button, clicks: 1, modifiers: self.modifiers });
+        }
+        self.repaint = true;
     }
 
     fn step_hold(&mut self) {
@@ -1916,9 +2073,20 @@ impl Ui {
         self.times = FrameTimes::default();
         self.frame += 1;
         self.store.now = self.time;
+        #[cfg(all(unix, feature = "hot-reload"))]
+        self.apply_patches();
         self.step_hold();
+        let touching = self.step_touches(dt);
+        #[cfg(all(unix, feature = "hot-reload"))]
+        crate::hot::guard(self, |ui| {
+            ui.run_handlers();
+            ui.run_timers();
+        });
+        #[cfg(not(all(unix, feature = "hot-reload")))]
         self.run_handlers();
+        #[cfg(not(all(unix, feature = "hot-reload")))]
         self.run_timers();
+        let living = self.step_lives(dt);
         self.store.run_tasks();
         self.times.handlers = started.elapsed();
         self.update_tooltip();
@@ -1953,7 +2121,9 @@ impl Ui {
             }
             self.apply_requests();
         }
-        let mut moving = self.advance_scrolls(dt);
+        self.make_room();
+        let mut moving = self.advance_scrolls(dt) | touching | living;
+        self.scroll_texts();
         if self.lists_moved() {
             // Scrolling brought other rows of a virtual list into range:
             // build them before painting.
@@ -1980,6 +2150,7 @@ impl Ui {
             moving = true;
         }
         self.advance_caret(dt);
+        self.dress_fields();
         let painting = crate::clock::Instant::now();
         moving |= self.paint(dt, rebuilt);
         self.times.paint = painting.elapsed();
@@ -1987,13 +2158,20 @@ impl Ui {
             self.drag_track(x, y, false);
         }
         self.collect_reports();
-        self.animating = moving;
+        self.collect_announcements();
+        // One more frame after an announcement, for a bridge to take it back,
+        // and for a host to take a reader where a handler said.
+        self.animating = moving || !self.said.is_empty() || self.store.read_from.is_some();
         self.repaint = false;
         if rebuilt {
             // The tree under the pointer may have changed without it moving.
             self.update_hover();
         }
         self.times.total = started.elapsed();
+        #[cfg(all(unix, feature = "hot-reload"))]
+        self.report_patches();
+        #[cfg(feature = "inspector")]
+        self.dev_frame();
         &self.scene
     }
 
@@ -2007,7 +2185,10 @@ impl Ui {
         if self.painted.len() == self.nodes.len() {
             for (node, painted) in self.nodes.iter().zip(&self.painted) {
                 if let Some(name) = &node.pointer.report {
-                    fresh.push(Report { name: name.to_string(), rect: painted.xf.bounds(painted.rect), visible: painted.visible() });
+                    let rect = painted.on_screen();
+                    // A clip it lies inside of cuts nothing.
+                    let clip = painted.clip.filter(|clip| !clip.leaves_whole(rect));
+                    fresh.push(Report { name: name.to_string(), rect, layout: painted.rect, transform: painted.xf, clip, radii: painted.radii, squircle: node.look.corner == CornerShape::Squircle, visible: painted.visible() });
                 }
             }
         }
@@ -2094,6 +2275,14 @@ impl Ui {
                 }
                 Queued::Drop(handler, payload, pointer) => handler(&mut act, &*payload, pointer),
                 Queued::Reorder(handler, from, to) => handler(&mut act, from, to),
+                Queued::Adjust(handler, adjust, by_keys) => {
+                    if by_keys {
+                        act.at_once();
+                    }
+                    act.store.by_keys = by_keys;
+                    handler(&mut act, adjust);
+                    act.store.by_keys = false;
+                }
             }
         }
         // Handlers that run during input (`on_key`) see that input's.
@@ -2161,6 +2350,7 @@ impl Ui {
                         self.diagnose(message);
                     }
                 },
+                Request::Correct(wrong, better) => self.correct(&wrong, &better),
                 Request::ScrollTo(name) => match self.find_target(&name) {
                     Some(index) => self.scroll_into_view(index),
                     None => {
@@ -2194,7 +2384,7 @@ impl Ui {
     }
 
     /// Select in the field a request found, or say why it cannot.
-    fn select_found(&mut self, index: usize, anchor: usize, focus: usize, call: &str) {
+    pub(crate) fn select_found(&mut self, index: usize, anchor: usize, focus: usize, call: &str) {
         let path = self.nodes[index].path.clone();
         if self.nodes[index].field.is_some() {
             self.set_focus(Some(index), true, false);
@@ -2285,6 +2475,10 @@ impl Ui {
             cx.flush_reads();
             el
         };
+        #[cfg(all(unix, feature = "hot-reload"))]
+        if self.view_failed() {
+            return;
+        }
         if root.scope.is_none() {
             root.scope = Some("".into());
         }
@@ -2363,7 +2557,7 @@ impl Ui {
         };
         let root_id = flatten(
             root,
-            Parent { index: None, path: "root".to_string(), dir: Dir::Column, scope: "".into(), pass_through: false },
+            Parent { index: None, path: "root".to_string(), dir: Dir::Column, scope: "".into(), pass_through: false, mirrored: self.store.device.preferences.right_to_left },
             &self.store,
             &mut tree,
             &mut flat,
@@ -2377,7 +2571,7 @@ impl Ui {
         while root_id.is_some() && !lifted.is_empty() {
             for item in std::mem::take(&mut lifted) {
                 let start = flat.len();
-                let parent = Parent { index: Some(0), path: item.path, dir: Dir::Column, scope: item.scope, pass_through: item.pass_through };
+                let parent = Parent { index: Some(0), path: item.path, dir: Dir::Column, scope: item.scope, pass_through: item.pass_through, mirrored: item.mirrored };
                 let place = item.el.layer;
                 let key = format!("{}\u{1}layer", parent.path);
                 let Some(id) = flatten(item.el, parent, &self.store, &mut tree, &mut flat, &mut problems, &mut lifted, &mut keep) else {
@@ -2598,6 +2792,7 @@ impl Ui {
         self.sync_fields();
         self.text.end_build();
         self.sync_scrollers();
+        self.sync_text_scrollers();
         self.apply_scroll_fixes();
         self.sync_focus();
         self.sync_modals();
@@ -2877,6 +3072,8 @@ impl Ui {
                 None => self.painted.get(index).is_some_and(|p| p.contains(x, y)),
             })
         });
+        let pressed = pressed.or_else(|| self.finger_pressed());
+        let heroes = self.hero_places();
         moving |= self.step_press_scales(pressed, carrying, dt);
         let focused_index = self.focused.as_deref().and_then(|path| self.index_of(path));
         moving |= self.step_landing(dt);
@@ -3080,7 +3277,7 @@ impl Ui {
                     // and origin (the last seven numbers) land at once;
                     // opacity and colors still travel.
                     let moves = target.len().saturating_sub(7);
-                    let fade = if entry.leaving { crate::motion::STATE_OUT } else { spring };
+                    let paint_spring = node.paint_spring.unwrap_or(spring);
                     let mut params_moving = false;
                     // A color fading to clear keeps its own hue/lightness
                     // while its alpha drops to zero (otherwise a light wash
@@ -3096,7 +3293,14 @@ impl Ui {
                         if snap_look || at_once || (still && i >= moves) {
                             *sprung = Sprung::at(goal);
                         }
-                        params_moving |= sprung.step(goal, fade, dt, 0.001);
+                        let by = if entry.leaving {
+                            crate::motion::STATE_OUT
+                        } else if i < moves {
+                            paint_spring
+                        } else {
+                            spring
+                        };
+                        params_moving |= sprung.step(goal, by, dt, 0.001);
                     }
                     if !params_moving {
                         entry.leaving = false;
@@ -3124,6 +3328,45 @@ impl Ui {
             // and all, without touching their layout targets.
             rect[0] += shift.0;
             rect[1] += shift.1;
+            let mut unreachable = match node.parent {
+                Some(_) if let Some(layer) = node.layer => painted[layer.owner].unreachable,
+                Some(p) => painted[p].unreachable,
+                None => false,
+            };
+            let mut parent_xf = parent_xf;
+            let values: &[f32] = if let Some(bound) = &node.bound {
+                let live = crate::live::Values { store: &self.store, scrolls: &self.scrolls };
+                let mut moved = bound.moved(&live);
+                for i in 0..2 {
+                    rect[2 + i] = moved.size[i].unwrap_or(rect[2 + i]);
+                }
+                let solid = |paint: Paint| theme.paint_over(paint, base);
+                let mut fill = bound.fill(&live).map(|(t, [from, to])| look::mix(solid(from), solid(to), t));
+                if let Some(hero) = heroes.iter().find(|hero| hero.to == index || hero.from == Some(index)) {
+                    let away = hero.along <= HERO_AT;
+                    if hero.to != index {
+                        moved.opacity *= if away { 1.0 } else { 0.0 };
+                    } else if let Some(from) = hero.from {
+                        if away {
+                            moved.opacity = 0.0;
+                        }
+                        let source = &self.nodes[from].look;
+                        let (outer, own, radius) = hero.place(parent_xf, rect, source.radii[0], look.radii[0]);
+                        (parent_xf, rect) = (outer, own);
+                        moved.radius = Some(radius);
+                        if let (crate::paint::Fill::Paint(a), crate::paint::Fill::Paint(b)) = (&source.fill, &look.fill) {
+                            fill = fill.or(Some(look::mix(solid(*a), solid(*b), hero.along.clamp(0.0, 1.0))));
+                        }
+                    } else {
+                        moved.opacity *= hero.along.clamp(0.0, 1.0);
+                    }
+                }
+                unreachable |= moved.opacity <= 0.001;
+                look::drive(look, &moved, fill, &mut scratch.values, &mut scratch.colors);
+                &scratch.values
+            } else {
+                values
+            };
             if let Some((follower, at, axes)) = follow
                 && follower == index
             {
@@ -3308,7 +3551,7 @@ impl Ui {
             // closes keeps light text until it lightens).
             let own_under = match &look.fill {
                 // (A clear fill staying clear shows nothing to solve against.)
-                crate::paint::Fill::Paint(_) if spring_moving && look.backdrop.is_none() && !(look.fill.is_clear() && decoded.fill.alpha <= 0.0) => {
+                crate::paint::Fill::Paint(_) if (spring_moving || node.bound.is_some()) && look.backdrop.is_none() && !(look.fill.is_clear() && decoded.fill.alpha <= 0.0) => {
                     base.under(decoded.fill.color, decoded.fill.alpha * opacity)
                 }
                 _ => look::lit(look, theme, base),
@@ -3341,8 +3584,18 @@ impl Ui {
                 });
             }
             let mut ink = None;
+            let plain_ink = || {
+                let live = crate::live::Values { store: &self.store, scrolls: &self.scrolls };
+                match node.bound.as_ref().and_then(|bound| bound.ink(&live)) {
+                    Some((t, ends)) => {
+                        let [from, to] = ends.map(|paint| theme.paint_over(paint, own_under));
+                        look::mix(from, to, t)
+                    }
+                    None => theme.paint_over(look.ink, own_under),
+                }
+            };
             if let Some(icon) = &node.vector {
-                let mut color = theme.paint_over(look.ink, own_under);
+                let mut color = plain_ink();
                 color.alpha *= direct;
                 if drawing && visible {
                     scene.prims.push(Prim::Vector(crate::scene::VectorDraw {
@@ -3356,7 +3609,16 @@ impl Ui {
                 ink = Some(color);
             }
             if let Some(text) = &node.text {
-                let mut resolved = theme.paint_over(look.ink, own_under);
+                // A faded line past its room fades over the room's last
+                // points; the rest of it is drawn at no alpha. One that reads
+                // from right to left begins at the right, and ends at the left.
+                let mut fade = decoded.fade.and_then(|fade| look::fade_span(rect[0], rect[2], text.shaped.width, fade));
+                let mut left = rect[0];
+                if text.shaped.rtl && let Some(span) = &mut fade {
+                    *span = span.map(|x| 2.0 * rect[0] + rect[2] - x);
+                    left += rect[2] - text.shaped.width;
+                }
+                let mut resolved = plain_ink();
                 resolved.alpha *= direct;
                 if drawing && visible {
                     let mut inks = crate::scene::Span { start: scene.inks.len() as u32, len: 0 };
@@ -3366,7 +3628,7 @@ impl Ui {
                             let mut fill = theme.paint_over(paint, own_under);
                             fill.alpha *= direct;
                             let mut q = crate::scene::Quad::new(
-                                [rect[0] + r[0], rect[1] + r[1], r[2], r[3]],
+                                [left + r[0], rect[1] + r[1], r[2], r[3]],
                                 fill.premultiplied(),
                             );
                             q.clip = clip;
@@ -3383,21 +3645,18 @@ impl Ui {
                         }
                         inks.len = rich.spans.len() as u32;
                     }
-                    // A faded line past its room fades over the room's last
-                    // points; the rest of it is drawn at no alpha. Wrapped or
-                    // truncated text whose glyphs still exceed its box (e.g.
-                    // an unbreakable long token) clips cleanly to its box.
-                    let fade = decoded.fade.and_then(|fade| look::fade_span(rect[0], rect[2], text.shaped.width, fade));
+                    // Wrapped or truncated text whose glyphs still exceed its
+                    // box (e.g. an unbreakable long token) clips cleanly to it.
                     let text_clip = if (text.style.wrap || (text.style.truncate && text.style.fade <= 0.0))
                         && text.shaped.width > rect[2] + 0.5
                     {
                         let box_rect = [rect[0], rect[1] - 4.0, rect[2], rect[3] + 8.0];
-                        Some(Clip { rect: box_rect, radii: [0.0; 4], squircle: false, xf }.within(clip))
+                        Some(Clip::new(box_rect, [0.0; 4], false, xf).within(clip, &mut scene.clips))
                     } else {
                         clip
                     };
                     scene.prims.push(Prim::Text(Text {
-                        origin: [rect[0], rect[1]],
+                        origin: [left, rect[1]],
                         shaped: text.shaped.clone(),
                         color: resolved.premultiplied(),
                         clip: text_clip,
@@ -3413,7 +3672,7 @@ impl Ui {
                             let mut color = theme.paint_over(paint, own_under);
                             color.alpha *= direct;
                             let style = if strike { crate::text::LineStyle::Single } else { span.underline_style };
-                            let r = [rect[0] + r[0], rect[1] + r[1], r[2], r[3]];
+                            let r = [left + r[0], rect[1] + r[1], r[2], r[3]];
                             crate::scene::push_line(&mut scene, r, style, color.premultiplied(), clip, xf);
                         }
                     }
@@ -3436,7 +3695,9 @@ impl Ui {
                         xf,
                         own_under,
                         direct,
-                        focused,
+                        focused && !self.store.device.native_caret && !self.store.window_inactive,
+                        // Whoever types has the caret at the end that would fade.
+                        look.fade.filter(|_| !focused),
                     );
                     ink = Some(field_ink);
                 }
@@ -3457,11 +3718,11 @@ impl Ui {
                 ring = Some(focus);
             }
             let inner_clip = if node.clip {
-                let bounds = Clip { rect, radii: decoded.radii, squircle: look.corner == CornerShape::Squircle, xf: hit_xf };
+                let bounds = Clip::new(rect, decoded.radii, look.corner == CornerShape::Squircle, hit_xf);
                 if let Some(&(_, transform, _)) = scratch.pressure.last() {
-                    scratch.pressure.push((node.end, transform, Some(Clip { xf, ..bounds }.within(clip))));
+                    scratch.pressure.push((node.end, transform, Some(Clip { xf, ..bounds }.within(clip, &mut scene.clips))));
                 }
-                Some(bounds.within(hit_clip))
+                Some(bounds.within(hit_clip, &mut scene.clips))
             } else {
                 hit_clip
             };
@@ -3492,6 +3753,7 @@ impl Ui {
             }
             painted.push(Painted {
                 rect,
+                radii: decoded.radii,
                 fill: decoded.fill,
                 opacity: opacity * parent_opacity,
                 ink,
@@ -3502,6 +3764,7 @@ impl Ui {
                 shift: child_shift,
                 xf: hit_xf,
                 inverse: hit_xf.inverse(),
+                unreachable,
             });
         }
         while let Some((_, bar)) = scratch.bars.pop() {
@@ -3550,17 +3813,26 @@ impl Ui {
     fn laid_out_boxes(&self, still: bool) -> Vec<LaidOut> {
         let mut boxes: Vec<LaidOut> = Vec::with_capacity(self.nodes.len());
         for node in &self.nodes {
-            let (parent_delta, shift, clip, parent_xf) = match node.parent {
-                Some(_) if let Some(layer) = node.layer => {
-                    let owner = &boxes[layer.owner];
+            let around = match node.layer {
+                Some(layer) if node.parent.is_some() => Some(layer.owner),
+                _ => node.parent,
+            };
+            boxes.push(self.laid_out_box(node, around.map(|i| &boxes[i]), still));
+        }
+        boxes
+    }
+
+    /// One node's box, in what is around it: its parent, or for a layer
+    /// the element it was written in.
+    fn laid_out_box(&self, node: &Node, around: Option<&LaidOut>, still: bool) -> LaidOut {
+        {
+            let (parent_delta, shift, clip, parent_xf) = match around {
+                Some(owner) if let Some(layer) = node.layer => {
                     let carried = if owner.xf.is_translation() { [owner.xf.0[4], owner.xf.0[5]] } else { [0.0, 0.0] };
                     let delta = (owner.rect[0] + carried[0] - layer.at[0], owner.rect[1] + carried[1] - layer.at[1]);
                     (delta, (0.0, 0.0), None, Affine::IDENTITY)
                 }
-                Some(p) => {
-                    let parent = &boxes[p];
-                    (parent.delta, parent.shift, parent.inner_clip, parent.xf)
-                }
+                Some(parent) => (parent.delta, parent.shift, parent.inner_clip, parent.xf),
                 None => ((0.0, 0.0), (0.0, 0.0), None, Affine::IDENTITY),
             };
             let (mut rect, own_delta) = if !still
@@ -3575,7 +3847,18 @@ impl Ui {
             };
             rect[0] += shift.0;
             rect[1] += shift.1;
-            let tf = &node.look.transform;
+            let mut tf = node.look.transform;
+            let mut unreachable = around.is_some_and(|a| a.unreachable);
+            if let Some(bound) = &node.bound {
+                let moved = bound.moved(&crate::live::Values { store: &self.store, scrolls: &self.scrolls });
+                for i in 0..2 {
+                    rect[2 + i] = moved.size[i].unwrap_or(rect[2 + i]);
+                    tf.translate[i] += moved.translate[i];
+                    tf.scale[i] *= moved.scale[i];
+                }
+                tf.rotate_deg += moved.rotate;
+                unreachable |= moved.opacity <= 0.001;
+            }
             let xf = if tf.translate == [0.0, 0.0] && tf.scale == [1.0, 1.0] && tf.rotate_deg == 0.0 {
                 parent_xf
             } else {
@@ -3583,7 +3866,8 @@ impl Ui {
                 parent_xf.then(&Affine::about(origin, tf.translate, tf.scale, tf.rotate_deg.to_radians()))
             };
             let inner_clip = if node.clip {
-                Some(Clip { rect, radii: node.look.radii, squircle: node.look.corner == CornerShape::Squircle, xf }.within(clip))
+                let own = Clip::new(rect, node.look.radii, node.look.corner == CornerShape::Squircle, xf);
+                Some(Clip { rect: own.seen_in(clip), ..own })
             } else {
                 clip
             };
@@ -3594,14 +3878,68 @@ impl Ui {
                     Axis::Y => child_shift.1 -= scroller.offset.value,
                 }
             }
-            boxes.push(LaidOut { rect, clip, inner_clip, delta: own_delta, shift: child_shift, xf, inverse: xf.inverse() });
+            LaidOut { rect, clip, inner_clip, delta: own_delta, shift: child_shift, xf, inverse: xf.inverse(), unreachable, outer: parent_xf }
         }
-        boxes
+    }
+
+    /// Whether live values have a node out of sight as of the last frame: no
+    /// finger, key or screen reader gets to it.
+    pub(crate) fn out_of_reach(&self, index: usize) -> bool {
+        self.painted.len() == self.nodes.len() && self.painted[index].unreachable
+    }
+
+    /// Where a node is on the target with nothing under way between shared
+    /// elements, and without its own transform.
+    fn resting_box(&self, index: usize) -> [f32; 4] {
+        let mut chain = vec![index];
+        while let Some(&i) = chain.last()
+            && let Some(around) = self.nodes[i].layer.map(|layer| layer.owner).or(self.nodes[i].parent)
+        {
+            chain.push(around);
+        }
+        let mut at: Option<LaidOut> = None;
+        for &i in chain.iter().rev() {
+            at = Some(self.laid_out_box(&self.nodes[i], at.as_ref(), self.store.reduced_motion));
+        }
+        at.map_or([0.0; 4], |laid| laid.outer.bounds(laid.rect))
+    }
+
+    /// Every shared element on its way ([`El::hero_to`](crate::El::hero_to)),
+    /// with the box it comes from and the one it goes to.
+    fn hero_places(&self) -> Vec<HeroPlace> {
+        let hero = |node: &Node| node.bound.as_ref().and_then(|bound| bound.hero.clone());
+        let live = crate::live::Values { store: &self.store, scrolls: &self.scrolls };
+        let mut out = Vec::new();
+        for (to, node) in self.nodes.iter().enumerate().filter(|(_, node)| node.bound.is_some()) {
+            let Some(crate::live::Hero { id, along: Some(along) }) = hero(node) else { continue };
+            let from = self.nodes.iter().position(|other| !other.ghost && hero(other).is_some_and(|h| h.along.is_none() && h.id == id));
+            let along = along.read(&live);
+            let start = from.map_or([0.0; 4], |from| self.resting_box(from));
+            out.push(HeroPlace { to, from, along, start, end: self.resting_box(to) });
+        }
+        out
     }
 
     fn hit_laid_out(&self, boxes: &[LaidOut], x: f32, y: f32) -> Option<usize> {
         let floor = self.nodes.iter().rposition(|node| node.modal).unwrap_or(0);
-        (floor..self.nodes.len()).rev().find(|&index| self.occludes_laid_out(index) && boxes[index].contains(x, y))
+        let clips = |at: usize| boxes[at].inner_clip;
+        (floor..self.nodes.len()).rev().find(|&index| !boxes[index].unreachable && self.occludes_laid_out(index) && boxes[index].contains(x, y) && self.inside_clips(index, clips, x, y))
+    }
+
+    /// Whether the point is inside the shape of every clip around a node:
+    /// its corners, which the node's own clip leaves to them.
+    fn inside_clips(&self, index: usize, clips: impl Fn(usize) -> Option<Clip>, x: f32, y: f32) -> bool {
+        let mut at = index;
+        // Nothing around a layer clips it.
+        while self.nodes[at].layer.is_none()
+            && let Some(parent) = self.nodes[at].parent
+        {
+            if self.nodes[parent].clip && !clips(parent).is_none_or(|clip| clip.contains(x, y)) {
+                return false;
+            }
+            at = parent;
+        }
+        true
     }
 
     fn occludes_laid_out(&self, index: usize) -> bool {
@@ -3638,8 +3976,7 @@ impl Ui {
         // Nothing under the topmost modal layer can be reached.
         let floor = self.nodes.iter().rposition(|node| node.modal).unwrap_or(0);
         let top = (floor..self.nodes.len()).rev().find(|&index| {
-            let painted = &self.painted[index];
-            self.occludes(index) && painted.contains(x, y)
+            !self.painted[index].unreachable && self.occludes(index) && self.painted[index].contains(x, y) && self.inside_clips(index, |at| self.painted[at].inner_clip, x, y)
         })?;
         let mut at = Some(top);
         while let Some(index) = at {
@@ -3711,10 +4048,56 @@ impl Ui {
         Handled::Yes
     }
 
+    /// Whether a touch at this point lands on something Secant shows or
+    /// handles, rather than on a cut or bare surface. Unlike [`over_ui`]
+    /// (the mouse's answer), an element that draws nothing and only listens
+    /// counts, and so does one that lets presses through.
+    ///
+    /// [`over_ui`]: Ui::over_ui
+    pub(crate) fn takes_at(&self, x: f32, y: f32) -> bool {
+        let handles = |node: &Node| {
+            node.pointer.handles() || node.on_press.is_some() || node.on_press_down.is_some() || node.field.is_some() || node.scroll.is_some()
+        };
+        if self.edge_gesture_at(x, y) {
+            return true;
+        }
+        let Some(top) = self.hit(x, y, |_, _| true) else { return false };
+        // A cut shows the host's content: only what listens on it, or
+        // around it up to the surface, takes the touch from the host.
+        let shows = |index: usize| {
+            let (node, painted) = (&self.nodes[index], &self.painted[index]);
+            painted.fill.alpha > 0.0
+                || node.picture.is_some()
+                || node.vector.is_some()
+                || node.text.is_some()
+                || look::paints_box(&node.look)
+                || node.takes_focus()
+        };
+        handles(&self.nodes[top]) || (!self.nodes[top].cut && shows(top)) || {
+            let mut at = self.nodes[top].parent;
+            std::iter::from_fn(|| {
+                let index = at?;
+                at = self.nodes[index].parent;
+                Some(index)
+            })
+            .any(|index| handles(&self.nodes[index]))
+        }
+    }
+
+    /// Something open waits to hear about a press anywhere outside it: a
+    /// modal layer, or an element with `on_press_outside` or `on_dismiss`.
+    pub(crate) fn listens_everywhere(&self) -> bool {
+        self.nodes.iter().any(|node| node.modal || node.pointer.outside.is_some() || node.pointer.dismiss.is_some())
+    }
+
     /// Enter and leave are for subtrees: an element is hovered while the
     /// pointer is over it or anything inside it, so a hover-tracking
     /// control inside a hover-held panel does not take the hover away.
     fn update_hover(&mut self) {
+        if self.touches.by_finger && self.captured.is_none() {
+            // A finger presses; it does not hover.
+            return;
+        }
         let mut at = match self.captured_index() {
             Some(index) => Some(index),
             None => self.pointer.and_then(|(x, y)| self.hit(x, y, |_, _| true)),
@@ -3953,7 +4336,7 @@ impl Ui {
                 return None;
             }
             let rect = match painted.clip {
-                Some(clip) => Clip { xf: painted.xf, ..Clip::rounded(painted.rect, 0.0) }.within(Some(clip)).rect,
+                Some(clip) => Clip::new(painted.rect, [0.0; 4], false, painted.xf).seen_in(Some(clip)),
                 None => painted.rect,
             };
             let [x, y] = painted.xf.apply([rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5]);
@@ -3979,6 +4362,26 @@ impl Ui {
     pub fn rect_of(&self, path: &str) -> Option<[f32; 4]> {
         let index = self.index_of(path)?;
         self.painted.get(index).map(Painted::on_screen)
+    }
+
+    /// Do what a handler does, from outside any: a host with news (an answer
+    /// from the network) that a view should follow with more than new state,
+    /// such as a field to focus once it is built ([`Act::focus_key`]), a
+    /// timer or words for a screen reader.
+    ///
+    /// ```
+    /// # use secant::prelude::*;
+    /// fn root(cx: &mut Cx) -> El {
+    ///     let code = cx.state("code", String::new);
+    ///     column().child(field(code).key("code").label("Code"))
+    /// }
+    /// let mut ui = Ui::new(ThemeSpec { seed: Seed::new(0.3, 0.5, 220.0), appearance: Appearance::Dark }, root);
+    /// ui.act(|act| act.focus_key("code"));
+    /// ui.frame(200.0, 100.0, 0.016);
+    /// assert!(ui.focused_field_traits().is_some());
+    /// ```
+    pub fn act<R>(&mut self, does: impl FnOnce(&mut Act) -> R) -> R {
+        does(&mut Act { store: &mut self.store })
     }
 
     /// Move keyboard focus to the first focusable element (in tree order)
@@ -4234,6 +4637,8 @@ struct Parent {
     dir: Dir,
     scope: Rc<str>,
     pass_through: bool,
+    /// Laid out from the right.
+    mirrored: bool,
 }
 
 /// The key of the drag preview, a child of the root.
@@ -4312,6 +4717,21 @@ fn flatten(
         ..Style::default()
     };
     let layout = el.layout;
+    let mirrored = layout.mirrored.unwrap_or(parent.mirrored);
+    // What scrolls or is sorted sideways counts from the left, and so does
+    // everything that moves it: it starts there in every language.
+    let sideways = scroll_axis == Some(Axis::X) || el.dir == Dir::Row && el.pointer.sort.is_some();
+    let turned = mirrored && layout.turns;
+    if mirrored && !sideways {
+        style.direction = taffy::Direction::Rtl;
+    }
+    if let (true, Some(text)) = (mirrored, &mut el.text) {
+        text.style.align = match text.style.align {
+            crate::text::TextAlign::Start => crate::text::TextAlign::Right,
+            crate::text::TextAlign::End => crate::text::TextAlign::Left,
+            align => align,
+        };
+    }
     if el.grow > 0.0 {
         // Share leftover space evenly rather than by content size, and let a
         // growing box shrink below its content instead of overflowing its
@@ -4405,10 +4825,11 @@ fn flatten(
                 let zero = LengthPercentageAuto::length(0.0);
                 let free = LengthPercentageAuto::auto();
                 // Fill the stack on any axis that has no explicit size.
+                let sized = el.width != Len::Auto;
                 style.inset = Rect {
-                    left: zero,
+                    left: if sized && parent.mirrored { free } else { zero },
                     top: zero,
-                    right: if el.width == Len::Auto { zero } else { free },
+                    right: if sized && !parent.mirrored { free } else { zero },
                     bottom: if el.height == Len::Auto { zero } else { free },
                 };
             }
@@ -4435,13 +4856,15 @@ fn flatten(
         value: spec.value,
         placeholder: spec.placeholder,
         placeholder_shaped: Rc::new(ShapedText::default()),
+        placeholder_ink: spec.placeholder_ink,
         multiline: spec.multiline,
-        style: spec.style,
+        style: if store.device.preferences.bold_text { TextStyle { weight: bolder(spec.style.weight), ..spec.style } } else { spec.style },
         on_submit: spec.on_submit,
         on_edit: spec.on_edit,
+        spans: spec.spans,
         options: spec.options,
     });
-    let looks = if el.disabled { None } else { state_looks(&el.look, &el.states) };
+    let mut looks = if el.disabled { None } else { state_looks(&el.look, &el.states) };
     for (name, restyle) in [("hover", &el.states.hover), ("focused", &el.states.focused), ("pressed", &el.states.pressed)] {
         if let Some(restyle) = restyle
             && let Some(what) = restyle(El::with_look(el.look.clone())).layout_changes(&El::with_look(el.look.clone()))
@@ -4481,7 +4904,21 @@ fn flatten(
         let mut tip = tip();
         tip.layer.get_or_insert(crate::layer::Place::TOOLTIP);
         tip.role.get_or_insert(Role::Tooltip);
-        lifted.push(Lifted { el: tip, path: format!("{path}/__tooltip"), scope: scope.clone(), owner: index, pass_through: true });
+        lifted.push(Lifted { el: tip, path: format!("{path}/__tooltip"), scope: scope.clone(), owner: index, pass_through: true, mirrored });
+    }
+    if store.device.preferences.bold_text {
+        let heavier = |spans: &mut Rc<[ShapeSpan]>| {
+            if spans.iter().any(|span| span.weight != 0) {
+                let bold = |span: &ShapeSpan| if span.weight == 0 { 0 } else { bolder(f32::from_bits(span.weight)).to_bits() };
+                *spans = spans.iter().map(|span| ShapeSpan { weight: bold(span), ..*span }).collect();
+            }
+        };
+        if let Some(text) = &mut el.text {
+            text.style.weight = bolder(text.style.weight);
+            if let Some(rich) = &mut text.rich {
+                heavier(&mut rich.shape);
+            }
+        }
     }
     let picture_measure = el
         .picture
@@ -4492,7 +4929,13 @@ fn flatten(
         })
         .or_else(|| el.vector.as_ref().map(|icon| Measure::Picture(icon.view()[2], icon.view()[3])));
     let restyled = |restyle: &Option<crate::el::Restyle>| restyle.as_ref().map(|r| Box::new(r(El::with_look(el.look.clone())).look));
-    let (enter, exit) = (restyled(&el.enter), restyled(&el.exit));
+    let (mut enter, mut exit) = (restyled(&el.enter), restyled(&el.exit));
+    if turned {
+        let states = looks.iter_mut().flat_map(|looks| looks.iter_mut());
+        for look in states.chain(enter.as_deref_mut()).chain(exit.as_deref_mut()).chain([&mut el.look]) {
+            look.transform.scale[0] = -look.transform.scale[0];
+        }
+    }
     // Text given an explicit max_width without truncate/fade wraps by default
     // instead of overflowing past its width cap.
     if let Some(text) = &mut el.text
@@ -4511,6 +4954,7 @@ fn flatten(
         path: path.clone(),
         parent: parent.index,
         end: index + 1,
+        written: 0,
         rect: [0.0; 4],
         padding: el.padding.map(|p| grid.authored(p) / grid.per_point()),
         look: el.look,
@@ -4542,6 +4986,8 @@ fn flatten(
         lands: el.lands,
         on_hover: el.on_hover,
         spring: el.spring,
+        paint_spring: el.paint_spring,
+        bound: el.bound,
         look_only: el.look_only,
         cycle: el.cycle,
         text: el.text.as_ref().map(|text| NodeText {
@@ -4606,7 +5052,7 @@ fn flatten(
     if let Some(mark) = memo.as_ref().filter(|mark| mark.kept) {
         let alone = el.children.is_empty() && el.text.is_none() && field_measure.is_none();
         if alone {
-            let root = Root { index, path: &path, dir: el.dir, pass_through, scope: &scope };
+            let root = Root { index, path: &path, dir: el.dir, pass_through, mirrored, scope: &scope };
             kept_ids = keep.splice(&mark.path, root, store, tree, out, problems);
         }
         if kept_ids.is_none() {
@@ -4663,7 +5109,7 @@ fn flatten(
             if child.layer.is_some() {
                 // Drawn above everything, laid out on its own: see `layer`.
                 let path = format!("{path}/{segment}");
-                lifted.push(Lifted { el: child, path, scope: scope.clone(), owner: index, pass_through });
+                lifted.push(Lifted { el: child, path, scope: scope.clone(), owner: index, pass_through, mirrored });
                 continue;
             }
             let child_parent = Parent {
@@ -4672,8 +5118,13 @@ fn flatten(
                 dir: el.dir,
                 scope: scope.clone(),
                 pass_through,
+                mirrored,
             };
+            let at = out.len();
             if let Some(id) = flatten(child, child_parent, store, tree, out, problems, lifted, keep) {
+                if layered {
+                    out[at].0.written = i;
+                }
                 placed.push((i, id));
             }
         }
@@ -4688,7 +5139,7 @@ fn flatten(
         // Layers written inside are flattened elsewhere, and a path met
         // twice has a layout node that does not last: neither is kept.
         let whole = !extended && lifted.len() == lifted_before && tree.spares() == spares_before;
-        let record = Flattened { index, dir: el.dir, pass_through, whole, problems: problems[problems_before..].to_vec() };
+        let record = Flattened { index, dir: el.dir, pass_through, mirrored, whole, problems: problems[problems_before..].to_vec() };
         keep.now.insert(mark.path, record);
     }
     let measure = match (el.text, field_measure) {
@@ -4737,6 +5188,7 @@ struct Flattened {
     index: usize,
     dir: Dir,
     pass_through: bool,
+    mirrored: bool,
     /// The nodes below the root are one run in `nodes`, each with a layout
     /// node that lasts.
     whole: bool,
@@ -4750,6 +5202,7 @@ struct Root<'a> {
     path: &'a str,
     dir: Dir,
     pass_through: bool,
+    mirrored: bool,
     scope: &'a Rc<str>,
 }
 
@@ -4805,6 +5258,7 @@ impl Keep<'_> {
             && was.scope == *root.scope
             && record.dir == root.dir
             && record.pass_through == root.pass_through
+            && record.mirrored == root.mirrored
             && record.whole
             && start <= end
             && end <= self.old.len();
@@ -4887,6 +5341,21 @@ impl Node {
         self.text.as_ref().map(|text| text.content.as_str())
     }
 
+    /// Its `on_adjust`, unless it is disabled.
+    pub(crate) fn a11y_adjust(&self) -> Option<crate::el::AdjustHandler> {
+        self.a11y.as_ref()?.adjust.clone().filter(|_| !self.disabled)
+    }
+
+    /// A named hole: a view of the host's shows through it.
+    pub(crate) fn is_hole(&self) -> bool {
+        self.cut && self.pointer.report.is_some()
+    }
+
+    /// Whether a menu press on it opens a menu of its own.
+    pub(crate) fn a11y_has_menu(&self) -> bool {
+        self.pointer.context.is_some() && !self.disabled
+    }
+
     /// Kept on screen only for its exit animation: no longer in the UI.
     pub(crate) fn a11y_leaving(&self) -> bool {
         self.ghost
@@ -4904,6 +5373,36 @@ impl Ui {
     /// The surface size of the last frame, logical pixels.
     pub(crate) fn a11y_size(&self) -> (f32, f32) {
         self.size
+    }
+
+    /// What the handlers of the last frame asked to be read out
+    /// ([`Act::announce`]), and those of the input before it. The next frame
+    /// replaces it. [`a11y::Bridge`](crate::a11y::Bridge) passes it on; a
+    /// host with announcements of its own reads it here.
+    pub fn announcements(&self) -> &[crate::a11y::Announcement] {
+        &self.said
+    }
+
+    fn collect_announcements(&mut self) {
+        self.said.clear();
+        for (text, urgent) in self.store.announce.drain(..) {
+            self.said_before += 1;
+            self.said.push(crate::a11y::Announcement { text, urgent, number: self.said_before });
+        }
+    }
+
+    /// Everything the pointer's menu press would run at the element's
+    /// middle. False if nothing there has a menu.
+    pub(crate) fn a11y_menu(&mut self, index: usize) -> bool {
+        let chain = self.logical_chain(&[index]);
+        if !chain.iter().any(|&i| self.nodes[i].pointer.context.is_some()) {
+            return false;
+        }
+        let Some(painted) = self.painted.get(index) else { return false };
+        let [x, y, w, h] = painted.on_screen();
+        let at = Pointer { button: Button::Secondary, ..Pointer::at(x + w / 2.0, y + h / 2.0) };
+        self.bubble(&chain, |p| p.context.clone(), at);
+        true
     }
 }
 

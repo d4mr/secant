@@ -108,7 +108,7 @@ pub(crate) fn effective_surface_l(theme: &Theme) -> f32 {
 /// The top-lit edge of a raised thing on the frame (a favorite tile, the
 /// selected row, the rail's active plate): bright along its top, gone by
 /// its middle.
-pub(crate) fn candy_rim(theme: &Theme) -> Gradient {
+pub fn candy_rim(theme: &Theme) -> Gradient {
     if theme.dark {
         Gradient::vertical().stop(0.0, Paint::white(0.16)).stop(0.45, Paint::white(0.0)).stop(1.0, Paint::white(0.03))
     } else {
@@ -117,7 +117,7 @@ pub(crate) fn candy_rim(theme: &Theme) -> Gradient {
 }
 
 /// The small shadow that sets that raised thing on the frame.
-pub(crate) fn contact_shadow(g: Glaze) -> Shadow {
+pub fn contact_shadow(g: Glaze) -> Shadow {
     Shadow::drop(1.0, 2.0).paint(g.contact)
 }
 

@@ -4,7 +4,15 @@ version = "0.0.1"
 edition = "2024"
 description = "Buffers, display maps, highlighting, diff and streaming text for Secant: a code editor and read-only code blocks."
 license = "MIT"
-publish = false
+rust-version = "1.95"
+repository = "https://github.com/d4mr/secant"
+homepage = "https://tangent.place/secant/"
+keywords = ["editor", "code", "markdown", "terminal", "secant"]
+categories = ["gui", "text-editors"]
+
+[package.metadata.docs.rs]
+features = ["kit"]
+targets = ["aarch64-apple-darwin"]
 
 [features]
 default = []
@@ -19,9 +27,9 @@ term = ["dep:secant-term"]
 workspace = ["term"]
 
 [dependencies]
-secant = { path = "..", default-features = false }
-secant-kit = { path = "../kit", optional = true }
-secant-term = { path = "term", optional = true }
+secant = { version = "0.0.1", path = "..", default-features = false }
+secant-kit = { version = "0.0.1", path = "../kit", optional = true }
+secant-term = { version = "0.0.1", path = "term", optional = true }
 # Lines end at `\n` only (the buffer normalizes `\r`): without
 # `unicode_lines` the rope agrees with the highlighter and the display map.
 ropey = { version = "1.6", default-features = false, features = ["simd"] }

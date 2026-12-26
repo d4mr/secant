@@ -118,6 +118,19 @@ fn snapping_is_explicit_and_survives_hostile_numbers() {
     assert_eq!(snap_stroke(-1.0, 2.0), 0.0);
 }
 
+/// A line of a third of a point is a pixel at 2x and at 3x wherever it
+/// lies, so no divider of a list is missing.
+#[test]
+fn a_thin_line_shows_wherever_it_lies() {
+    for scale in [2.0, 3.0] {
+        for n in 0..40 {
+            let r = snap_rect([4.0, 52.0 * n as f32 + n as f32 * 0.07, 80.0, 1.0 / 3.0], [0.0, 0.0], scale);
+            assert!((r[3] * scale - 1.0).abs() < 1e-3, "row {n} at {scale}: {}", r[3] * scale);
+        }
+    }
+    assert_eq!(snap_rect([0.0, 0.45, 9.0, 0.2], [0.0, 0.0], 2.0)[3], 0.0);
+}
+
 /// An edge exactly halfway between two device pixels goes toward zero;
 /// anything off the midpoint rounds to the nearest pixel.
 #[test]

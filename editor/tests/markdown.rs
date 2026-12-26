@@ -324,6 +324,32 @@ fn scrolling_up_stops_following_and_holds_still_while_streaming() {
     assert!(!handle.following());
 }
 
+/// Held past the top, a selection scrolls on by itself until let go.
+#[test]
+fn a_selection_held_past_the_edge_scrolls_on() {
+    let handle = MarkdownHandle::new(Markdown::new());
+    handle.push_str(&transcript(40));
+    let mut ui = ui_for(&handle);
+    let run = |ui: &mut Ui| {
+        for _ in 0..60 {
+            ui.frame(800.0, 600.0, 1.0 / 60.0);
+        }
+        (handle.anchor(), handle.selection().map(|(a, _)| a))
+    };
+    ui.input(Input::PointerDown { x: 300.0, y: 300.0 });
+    ui.input(Input::PointerMove { x: 280.0, y: 200.0 });
+    let (at, start) = run(&mut ui);
+    assert_eq!(run(&mut ui).0, at, "inside it rests");
+    ui.input(Input::PointerMove { x: 280.0, y: -30.0 });
+    let (up, further) = run(&mut ui);
+    assert!(up.0 < at.0, "{up:?} is above {at:?}");
+    assert!(further < start, "and selects what it passes: {further:?}");
+    ui.input(Input::PointerUp { x: 280.0, y: -30.0 });
+    let (rest, _) = run(&mut ui);
+    assert_eq!(run(&mut ui).0, rest);
+    assert!(!ui.animating());
+}
+
 #[test]
 fn selection_copies_text_and_markdown_across_blocks() {
     let handle = MarkdownHandle::new(Markdown::parse("# Title\n\nFirst **para**.\n\n```sh\nls -la\n```\n\nLast one.\n"));
@@ -350,4 +376,127 @@ fn selection_copies_text_and_markdown_across_blocks() {
     ui.input(Input::PointerUp { x: cx, y: cy });
     ui.frame(800.0, 600.0, 0.05);
     assert!(ui.diagnostics().is_empty(), "{:?}", ui.diagnostics());
+}
+
+const PROSE: &str = "Wrapped **bold words** and `inline code` with a [link that goes on](https://example.com) for a while, \
+                     then ~~something gone~~ and enough plain words after it to fill a few lines of the transcript, 日本語の文章も、and the end.\n";
+
+/// A document 420 points wide with the default style, and its text prims.
+fn narrow(handle: &MarkdownHandle) -> Ui {
+    let view = handle.clone();
+    let mut ui = Ui::new(theme(Appearance::Dark), move |cx| column().fill_width().fill_height().child(markdown_with(cx, &view, &MarkdownStyle::default())));
+    ui.frame(420.0, 600.0, 0.0);
+    ui.frame(420.0, 600.0, 0.016);
+    ui
+}
+
+#[test]
+fn a_paragraph_is_one_text_and_a_press_lands_on_the_letter_drawn_there() {
+    let handle = MarkdownHandle::new(Markdown::parse(PROSE));
+    let ui = narrow(&handle);
+    let texts: Vec<_> = ui.scene().texts().collect();
+    assert_eq!(texts.len(), 1, "one element, however many lines");
+    let (text, shaped) = (texts[0], &texts[0].shaped);
+    assert!(shaped.lines.len() >= 4, "{} lines", shaped.lines.len());
+    assert!(shaped.lines.iter().all(|l| (l[1] - 22.0).abs() < 0.01), "at the style's line height: {:?}", shaped.lines);
+    // Every caret of the drawn text, pressed.
+    for edge in &shaped.edges {
+        let [top, height] = shaped.lines[edge.line as usize];
+        let hit = handle.hit(text.origin[0] + edge.x, text.origin[1] + top + height / 2.0).unwrap();
+        let there = shaped.edges.iter().filter(|e| e.line == edge.line && (e.x - edge.x).abs() < 0.01).any(|e| e.byte as usize == hit.offset);
+        assert!(there, "{edge:?} hit {hit:?}");
+    }
+    // Code is in the mono face, a link underlined and what is gone struck
+    // through by the text itself.
+    let faces = shaped.runs.iter().map(|r| r.font.data.id()).collect::<std::collections::HashSet<_>>();
+    let styles = |words: &str| {
+        let at = shaped.shown.find(words).unwrap();
+        let mut lines = Vec::new();
+        shaped.range_rects(at..at + words.len(), |line, _| lines.push(line));
+        lines
+    };
+    assert!(faces.len() >= 2, "a second face");
+    assert!(!styles("inline code").is_empty() && !styles("something gone").is_empty());
+}
+
+#[test]
+fn a_selection_covers_the_lines_it_is_on() {
+    let handle = MarkdownHandle::new(Markdown::parse(PROSE));
+    let mut ui = narrow(&handle);
+    let shown = ui.scene().texts().next().unwrap().shaped.clone();
+    let quads = |ui: &Ui| ui.scene().prims.iter().filter(|p| matches!(p, secant::scene::Prim::Quad(_))).count();
+    let before = quads(&ui);
+    let at = shown.shown.find("bold").unwrap();
+    let to = shown.shown.find("enough").unwrap();
+    let mut lines = 0;
+    shown.range_rects(at..to, |_, _| lines += 1);
+    assert!(lines >= 2);
+    let pos = |offset| secant_editor::markdown::Pos { block: 0, offset };
+    handle.set_selection(Some((pos(at), pos(to))));
+    handle.notify(&mut ui);
+    ui.frame(420.0, 600.0, 0.03);
+    assert_eq!(quads(&ui) - before, lines);
+    assert_eq!(handle.copy_text().unwrap(), shown.shown[at..to]);
+}
+
+#[test]
+fn headings_are_headings_to_a_screen_reader() {
+    let handle = MarkdownHandle::new(Markdown::parse("# Title\n\nWords.\n\n### Part\n"));
+    let ui = narrow(&handle);
+    let mut bridge = secant::a11y::Bridge::new();
+    let update = bridge.full(&ui);
+    let headings: Vec<_> = update.nodes.iter().filter(|(_, n)| n.role() == secant::a11y::accesskit::Role::Heading).map(|(_, n)| (n.level(), n.label().or(n.value()).map(str::to_string))).collect();
+    assert_eq!(headings, [(Some(1), Some("Title".to_string())), (Some(3), Some("Part".to_string()))]);
+}
+
+#[test]
+fn only_the_visible_part_of_a_giant_paragraph_is_drawn() {
+    let giant: String = (0..6000).map(|i| format!("word{i} ")).collect();
+    let handle = MarkdownHandle::new(Markdown::parse(&giant));
+    let mut ui = narrow(&handle);
+    let glyphs = |ui: &Ui| ui.scene().texts().map(|t| t.shaped.runs.iter().map(|r| r.glyphs.len()).sum::<usize>()).sum::<usize>();
+    assert!(glyphs(&ui) < 15_000, "{} glyphs for a page", glyphs(&ui));
+    assert_eq!(handle.layouts_made(), 1);
+    // Nothing is lost where it is cut.
+    handle.select_all();
+    assert_eq!(handle.copy_text().unwrap(), giant.trim_end());
+    handle.scroll_to_top();
+    handle.notify(&mut ui);
+    ui.frame(420.0, 600.0, 0.03);
+    // Every word comes by, once, in order.
+    let mut words: Vec<String> = Vec::new();
+    let mut last = (usize::MAX, 0);
+    loop {
+        for text in ui.scene().texts() {
+            let mut here = text.shaped.shown.split_whitespace();
+            if let Some(first) = here.next()
+                && words.last().is_none_or(|had| had[4..].parse::<usize>().unwrap() < first[4..].parse::<usize>().unwrap())
+            {
+                words.push(first.to_string());
+                words.extend(here.map(str::to_string));
+            }
+        }
+        handle.scroll_by(1500.0);
+        handle.notify(&mut ui);
+        ui.frame(420.0, 600.0, 0.03);
+        let anchor = (handle.anchor().0, handle.anchor().1 as i32);
+        if anchor == last {
+            break;
+        }
+        last = anchor;
+    }
+    assert_eq!(words, giant.split_whitespace().collect::<Vec<_>>());
+}
+
+/// Pictures to look at, with `SECANT_PICTURES` set.
+#[test]
+fn it_draws() {
+    let Some(out) = std::env::var_os("SECANT_PICTURES") else { return };
+    let doc = format!("## A heading with `code` in it\n\n{PROSE}\n- first with **weight**\n- [x] done, see [the notes](x)\n\n> Quoted words that are long enough to wrap onto a second line of the quote.\n\n| Name | Size |\n|---|---:|\n| `lib.rs` | 12 |\n| [readme](x) | `3` |\n\n```rust\nfn main() {{}}\n```\n");
+    let handle = MarkdownHandle::new(Markdown::parse(&doc));
+    let mut ui = narrow(&handle);
+    handle.set_selection(Some((secant_editor::markdown::Pos { block: 1, offset: 30 }, secant_editor::markdown::Pos { block: 1, offset: 130 })));
+    handle.notify(&mut ui);
+    ui.frame(420.0, 600.0, 0.03);
+    secant::gpu::snapshot(ui.scene(), 420.0, 600.0, 2.0).unwrap().write_png(&std::path::Path::new(&out).join("markdown.png")).unwrap();
 }

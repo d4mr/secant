@@ -2,7 +2,7 @@
 //! by glass, read back from the GPU; written in place without a copy;
 //! replaced and removed without keeping a reference to it.
 
-#![cfg(all(target_os = "macos", feature = "gpu"))]
+#![cfg(all(any(target_os = "macos", target_os = "ios"), feature = "gpu"))]
 
 use std::ffi::c_void;
 

@@ -18,6 +18,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
 
+use secant::a11y::TextCells;
 use secant::prelude::*;
 use secant::text::{Font, Span, mono_advance, shape_line_in};
 use secant::theme::Theme;
@@ -25,10 +26,12 @@ use secant::theme::Theme;
 use crate::buffer::Bias;
 use crate::diff::{Diff, GutterMark};
 use crate::display::{BlockStyle, CellKind, DisplayPoint, DisplayRow, RowKind, tab};
+use crate::edge::EdgeDrag;
 use crate::editor::{ClickModifiers, Editor, Viewport};
 use crate::keymap;
+use crate::selection::Sel;
 use crate::syntax::{Highlight, Language};
-use crate::theme::{SyntaxInk, Wash};
+use crate::theme::{SyntaxInk, Wash, ink_for};
 
 /// A shared model every editor view reads: bumping it rebuilds all of them.
 /// One editor changing does not need it; [`EditorHandle::notify`] rebuilds
@@ -79,6 +82,7 @@ struct Placed {
     text_x: f32,
     pad_y: f32,
     line_height: f32,
+    height: f32,
     scroll_top: f32,
     char_w: f32,
     /// Column edges (`xs[c]` is the left of column `c`) per built row.
@@ -95,6 +99,7 @@ struct Inner {
     id: u64,
     /// The primary button went down on the view and has not come up.
     pressed: bool,
+    edge: EdgeDrag,
     editor: Editor,
     diff_base: Option<String>,
     diff: Option<(u64, Diff)>,
@@ -128,6 +133,7 @@ impl EditorHandle {
                 id
             }),
             pressed: false,
+            edge: EdgeDrag::default(),
             editor,
             diff_base: None,
             diff: None,
@@ -221,15 +227,31 @@ impl EditorHandle {
 
     /// The pointer moved with the button held.
     pub fn pointer_drag(&self, x: f32, y: f32) {
-        let at = self.hit(x, y);
-        self.update(|e| {
-            e.drag_to(at);
-            e.autoscroll();
-        });
+        let inside = {
+            let mut inner = self.0.borrow_mut();
+            let height = inner.placed.height;
+            inner.edge.moved(x, y, height)
+        };
+        let at = self.hit(inside.0, inside.1);
+        self.update(|e| e.drag_to(at));
     }
 
     pub fn pointer_up(&self) {
+        self.0.borrow_mut().edge = EdgeDrag::default();
         self.update(|e| e.release());
+    }
+
+    /// While a drag is held past the view's edge: scroll on, and take the
+    /// selection with it.
+    fn edge_scroll(&self, now: f64) {
+        let step = {
+            let mut inner = self.0.borrow_mut();
+            let height = inner.placed.height;
+            inner.edge.step(now, height)
+        };
+        let Some((dy, (x, y))) = step else { return };
+        self.scroll_pixels(-dy);
+        self.pointer_drag(x, y);
     }
 
     /// Scroll by pixels (positive moves the content down, toward the
@@ -362,9 +384,7 @@ fn leading_indent(text: &str, tab_size: u32) -> Option<u32> {
 }
 
 struct Frame<'a> {
-    theme: &'a Theme,
     style: &'a EditorStyle,
-    bg_l: f32,
     char_w: f32,
     text_dy: f32,
     washes: [Paint; 10],
@@ -388,15 +408,11 @@ impl Frame<'_> {
         self.washes[wash as usize]
     }
 
-    fn ink(&self, ink: SyntaxInk) -> Paint {
-        ink.paint(self.theme, self.bg_l)
-    }
-
     fn run(&self, text: &str, x: f32, y: f32, ink: SyntaxInk, weight: f32) -> El {
         let mut t = secant::text(text)
             .font(Font::Mono)
             .font_size(self.style.font_size)
-            .ink(self.ink(ink))
+            .ink(ink)
             .offset(x, y + self.text_dy);
         if weight != 400.0 {
             t = t.weight(weight);
@@ -413,6 +429,10 @@ fn row_runs(f: &Frame, editor: &Editor, row: &DisplayRow, xs: &[f32], ox: f32, y
         match chunk.kind {
             CellKind::Tab => {}
             CellKind::Control => out.push(f.run(&chunk.text, x0, y, SyntaxInk::Ghost, 400.0)),
+            CellKind::Inlay(id) if editor.composing().is_some_and(|c| c.id == id) => {
+                let line = Span::new(0..chunk.text.len()).underline(Ink::Primary);
+                out.push(rich_text(chunk.text.as_str(), vec![line]).font(Font::Mono).font_size(f.style.font_size).ink(SyntaxInk::Plain).offset(x0, y + f.text_dy));
+            }
             CellKind::Inlay(_) => out.push(f.run(&chunk.text, x0, y, SyntaxInk::Ghost, 400.0)),
             CellKind::Fold(_) => {
                 let x1 = ox + edge(xs, chunk.col + chunk.cols, f.char_w);
@@ -433,7 +453,7 @@ fn row_runs(f: &Frame, editor: &Editor, row: &DisplayRow, xs: &[f32], ox: f32, y
                 for h in highlights.iter() {
                     let (s, e) = ((h.start as usize).max(start), (h.end as usize).min(end));
                     if s < e && h.highlight != Highlight::Plain {
-                        let ink = f.ink(SyntaxInk::for_highlight(h.highlight));
+                        let ink = ink_for(h.highlight);
                         spans.push(Span::new(s - start..e - start).ink(ink));
                     }
                 }
@@ -442,7 +462,7 @@ fn row_runs(f: &Frame, editor: &Editor, row: &DisplayRow, xs: &[f32], ox: f32, y
                         rich_text(chunk.text.as_str(), spans)
                             .font(Font::Mono)
                             .font_size(f.style.font_size)
-                            .ink(f.ink(SyntaxInk::Plain))
+                            .ink(SyntaxInk::Plain)
                             .offset(x0, y + f.text_dy),
                     );
                 }
@@ -511,28 +531,35 @@ fn editor_key(handle: &EditorHandle, act: &mut Act, press: KeyPress) -> Handled 
     {
         return Handled::Yes;
     }
-    let handled = handle.update(|e| {
-        let handled = keymap::handle_key(e, press);
-        if handled {
-            e.autoscroll();
-        }
-        handled
+    let Some(command) = keymap::command_for(press) else { return Handled::No };
+    handle.update(|e| {
+        e.run_with(command, act.clipboard());
+        e.autoscroll();
     });
-    if handled {
-        handle.notify_act(act);
-        Handled::Yes
-    } else {
-        Handled::No
-    }
+    handle.notify_act(act);
+    Handled::Yes
 }
 
 /// Typed text for the editor, as its view handles it: the host's text hook
-/// first, then inserted. Compositions are not drawn yet: the final text is
-/// inserted when the input method commits it.
+/// first, then inserted. A composition is shown at the caret until the
+/// input method commits it.
 fn editor_text(handle: &EditorHandle, act: &mut Act, input: TextInput) -> Handled {
-    if let TextInput::Commit(text) = input
-        && !text.is_empty()
-    {
+    let text = match input {
+        TextInput::Commit(text) => text,
+        TextInput::Compose { text, selection } => {
+            handle.update(|e| {
+                e.compose(&text, selection.map(|(_, caret)| caret));
+                e.autoscroll();
+            });
+            handle.notify_act(act);
+            return Handled::Yes;
+        }
+    };
+    if handle.with(|e| e.composing().is_some()) {
+        handle.update(|e| e.compose("", None));
+        handle.notify_act(act);
+    }
+    if !text.is_empty() {
         let hook = handle.0.borrow().text_hook.clone();
         if let Some(hook) = hook
             && hook(act, &text).yes()
@@ -558,7 +585,11 @@ fn editor_view(cx: &mut Cx, handle: &EditorHandle, style: &EditorStyle) -> El {
     {
         handle.fit(style, w, h);
     }
-    let focused = cx.focused();
+    if handle.0.borrow().edge.held() {
+        handle.edge_scroll(cx.now());
+        cx.request_frame();
+    }
+    let focused = cx.focused() && cx.window_active();
     let theme = cx.theme().clone();
     let mut el = build(&theme, handle, style, focused || style.carets_unfocused, true);
     if style.fill {
@@ -664,7 +695,7 @@ fn build(theme: &Theme, handle: &EditorHandle, style: &EditorStyle, carets: bool
     let char_w = advance('0', size);
     let text_h = size * 1.3;
     let washes = WASHES.map(|w| w.paint(theme, bg.l));
-    let f = Frame { theme, style, bg_l: bg.l, char_w, text_dy: ((lh - text_h) / 2.0).round(), washes };
+    let f = Frame { style, char_w, text_dy: ((lh - text_h) / 2.0).round(), washes };
     let viewport = editor.viewport();
     let lines = editor.buffer().line_count();
     let gutter_w = if style.gutter { gutter_width(style, lines) } else { 0.0 };
@@ -835,11 +866,20 @@ fn build(theme: &Theme, handle: &EditorHandle, style: &EditorStyle, carets: bool
         }
     }
 
-    // Carets.
+    // Carets. The newest one is inside what is being composed, if anything
+    // is: where the input method has it.
+    let caret_at = |sel: &Sel| {
+        let composing = editor.composing().filter(|_| sel.id == newest.id);
+        let mut p = editor.display().to_display(sel.head, if composing.is_some() { Bias::Left } else { Bias::Right });
+        if let Some(composing) = composing {
+            p.col += composing.text[..composing.caret].chars().map(|c| crate::display::tab::width(c, 0, tab_size)).sum::<u32>();
+        }
+        p
+    };
     if carets {
         let caret_paint = Paint::Tok(Tok::Accent);
         for sel in &sels {
-            let p = editor.display().to_display(sel.head, Bias::Right);
+            let p = caret_at(sel);
             if let Some(i) = row_index(p.row) {
                 let x = text_x + edge(&edges[i], p.col, char_w);
                 marks.push(quad(x - 0.75, y_of(p.row) + 2.0, 1.5, lh - 4.0, caret_paint).radius(0.75));
@@ -902,8 +942,33 @@ fn build(theme: &Theme, handle: &EditorHandle, style: &EditorStyle, carets: bool
                     GutterMark::Modified => (SyntaxInk::Warning, lh, 0.0),
                     GutterMark::DeletedAbove => (SyntaxInk::Deleted, 3.0, -1.5),
                 };
-                gutter.push(quad(x, y + dy, 2.5, h, f.ink(ink)).radius(1.0));
+                gutter.push(quad(x, y + dy, 2.5, h, ink.into()).radius(1.0));
             }
+        }
+    }
+
+    let mut el = stack().size(width, height).fill(style.surface).clip().children(washes).children(texts).children(marks).children(gutter);
+    if interactive {
+        // Where an input method puts its window.
+        let p = caret_at(&newest);
+        if let Some(i) = row_index(p.row) {
+            el = el.text_input_rect([text_x + edge(&edges[i], p.col, char_w), y_of(p.row), 1.5, lh]);
+        }
+        let (text, widths, starts) = rows_text(&rows, &edges, size, tab_size);
+        // Off the top is the start of what shows, off the bottom its end.
+        let byte = |at: usize| {
+            let p = editor.display().to_display(at, Bias::Right);
+            match row_index(p.row) {
+                Some(i) => byte_at(&text, &widths, starts[i], edge(&edges[i], p.col, char_w)),
+                None if rows.first().is_some_and(|row| p.row >= row.row) => text.len(),
+                None => 0,
+            }
+        };
+        let selection = (byte(newest.tail), byte(newest.head));
+        let cells = TextCells { origin: [text_x, rows.first().map_or(pad, |r| y_of(r.row))], line: lh, widths };
+        el = el.value(text).a11y_cells(cells).a11y_selection(selection.0, selection.1);
+        if editor.read_only() {
+            el = el.description("Read-only");
         }
     }
 
@@ -911,19 +976,61 @@ fn build(theme: &Theme, handle: &EditorHandle, style: &EditorStyle, carets: bool
         text_x,
         pad_y: pad,
         line_height: lh,
+        height,
         scroll_top: top,
         char_w,
         rows: rows.iter().zip(edges).map(|(r, xs)| (r.row, xs)).collect(),
     };
 
-    stack()
-        .size(width, height)
-        .fill(style.surface)
-        .clip()
-        .children(washes)
-        .children(texts)
-        .children(marks)
-        .children(gutter)
+    el
+}
+
+/// The built rows as assistive technology reads them, a line each; how wide
+/// each character is; and where each row starts, in bytes and in characters.
+fn rows_text(rows: &[DisplayRow], edges: &[Vec<f32>], size: f32, tab_size: u32) -> (String, Vec<f32>, Vec<(usize, usize)>) {
+    let length = rows.iter().map(|row| row.width as usize + 1).sum();
+    let (mut text, mut widths, mut starts) = (String::with_capacity(length), Vec::with_capacity(length), Vec::with_capacity(rows.len()));
+    let space = advance(' ', size);
+    for (i, (row, edges)) in rows.iter().zip(edges).enumerate() {
+        if i > 0 {
+            text.push('\n');
+            widths.push(0.0);
+        }
+        starts.push((text.len(), widths.len()));
+        if let RowKind::Block { text: block, .. } = &row.kind {
+            text.push_str(block);
+            widths.extend(block.chars().map(|c| advance(c, size)));
+        }
+        for chunk in &row.chunks {
+            let mut col = chunk.col;
+            let mut left = edge(edges, col, space);
+            text.push_str(&chunk.text);
+            widths.extend(chunk.text.chars().map(|c| {
+                col += match chunk.kind {
+                    CellKind::Tab => 1,
+                    _ if c.is_ascii_graphic() || c == ' ' => 1,
+                    CellKind::Text => tab::width(c, col, tab_size),
+                    _ => c_width(c),
+                };
+                let from = std::mem::replace(&mut left, edge(edges, col, space));
+                left - from
+            }));
+        }
+    }
+    (text, widths, starts)
+}
+
+/// The byte of `text` for the character at `x` in the row that starts at
+/// `start` ([`rows_text`]).
+fn byte_at(text: &str, widths: &[f32], start: (usize, usize), x: f32) -> usize {
+    let mut left = 0.0;
+    for ((at, c), &width) in text[start.0..].char_indices().zip(&widths[start.1..]) {
+        if c == '\n' || width > 0.0 && left > x - 0.5 {
+            return start.0 + at;
+        }
+        left += width;
+    }
+    text.len()
 }
 
 /// [`editor_with`] on a kit card (lifted, with the kit's elevation), the

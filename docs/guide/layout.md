@@ -79,3 +79,14 @@ fn mail(cx: &mut Cx) -> El {
     if narrow { list() } else { row().child(list()).child(detail()) }
 }
 ```
+
+## Languages read from the right
+
+In an app whose language is read from right to left, everything is mirrored without a word from you: rows and grids start at the right, `Align::Start` and `TextAlign::Start` are the right edge. Sides that you name stay the sides they are, as in `.padding_sides(..)`, `.left(..)` and margins, and a row that scrolls sideways starts at the left.
+
+| Add | To |
+| --- | --- |
+| `.turns()` | turn an icon that points along the text: back, forward, send |
+| `.mirrored(false)` | leave a part as it is: a player's controls, a number pad, a chart |
+
+[`cx.right_to_left()`](crate::Cx::right_to_left) says which it is, for what you place yourself. The host tells it with [`Preferences`](crate::Preferences).

@@ -5,6 +5,7 @@
 #![allow(clippy::single_range_in_vec_init)]
 
 use secant::prelude::*;
+use secant::Clipboard;
 use secant_editor::{ClickModifiers, Editor, EditorHandle, EditorStyle, Language, Viewport, code_block, editor_with};
 
 fn theme() -> ThemeSpec {
@@ -263,4 +264,205 @@ fn hooks_see_keys_and_text_first() {
     ui.input(Input::KeyDown { key: Key::Enter, modifiers: Modifiers::NONE, repeat: false });
     ui.frame(900.0, 700.0, 0.048);
     assert_eq!(handle.with(|e| e.text()), "ac\n");
+}
+
+/// An input method's text is drawn at the caret, over what was selected,
+/// with the caret inside it, and is not in the buffer until it is taken.
+#[test]
+fn a_composition_is_drawn_where_it_will_go() {
+    let handle = EditorHandle::new(Editor::new("let a = old;\nnext"));
+    handle.update(|e| e.set_viewport(Viewport { rows: 5, cols: 40 }));
+    let mut ui = ui_for(&handle);
+    let (x, y) = ui.find_label("Editor").unwrap();
+    ui.input(Input::PointerDown { x, y });
+    ui.input(Input::PointerUp { x, y });
+    ui.frame(900.0, 700.0, 0.016);
+    handle.update(|e| e.set_selections([8..11]));
+    handle.notify(&mut ui);
+    ui.frame(900.0, 700.0, 0.016);
+    let texts = |ui: &Ui| ui.scene().texts().map(|t| (t.shaped.shown.to_string(), t.origin[0])).collect::<Vec<_>>();
+    let caret = |ui: &Ui| ui.text_input_rect().expect("it takes text")[0];
+    let cell = secant::text::mono_advance(13.0, 400.0).unwrap();
+    // How wide the fallback font sets a full-width character.
+    let wide = 13.0;
+    let start = texts(&ui).iter().find(|t| t.0.starts_with("let")).expect("the line").1;
+    assert_eq!(ui.input(Input::Compose { text: "かな".into(), selection: Some((3, 3)) }), Handled::Yes);
+    ui.frame(900.0, 700.0, 0.016);
+    assert_eq!(handle.with(|e| e.text()), "let a = ;\nnext", "the selection is replaced, the composition is not text yet");
+    let drawn = texts(&ui).into_iter().find(|t| t.0 == "かな").expect("the composition is drawn");
+    assert!((drawn.1 - (start + 8.0 * cell)).abs() < 1.0, "{} is at column 8", drawn.1);
+    assert!((caret(&ui) - (start + 8.0 * cell + wide)).abs() < 1.0, "the caret is after か");
+    if let Some(out) = std::env::var_os("SECANT_PICTURES") {
+        let picture = secant::gpu::snapshot(ui.scene(), 360.0, 80.0, 2.0).unwrap();
+        picture.write_png(std::path::Path::new(&out).join("composition.png")).unwrap();
+    }
+    // It changes and is taken: one insertion, one undo.
+    ui.input(Input::Compose { text: "仮名".into(), selection: None });
+    ui.frame(900.0, 700.0, 0.016);
+    assert!(texts(&ui).iter().all(|t| t.0 != "かな"));
+    assert!((caret(&ui) - (start + 8.0 * cell + 2.0 * wide)).abs() < 1.0, "at its end");
+    ui.input(Input::Commit { text: "仮名".into() });
+    ui.frame(900.0, 700.0, 0.016);
+    assert_eq!(handle.with(|e| (e.text(), e.composing().is_some())), ("let a = 仮名;\nnext".to_string(), false));
+    handle.update(|e| e.run(secant_editor::Command::Undo));
+    assert_eq!(handle.with(|e| e.text()), "let a = old;\nnext", "one undo");
+    handle.update(|e| e.run(secant_editor::Command::Redo));
+    handle.update(|e| e.set_selections([14..14]));
+    // Cancelled, nothing stays.
+    ui.input(Input::Compose { text: "x".into(), selection: None });
+    ui.input(Input::Compose { text: String::new(), selection: None });
+    ui.frame(900.0, 700.0, 0.016);
+    assert_eq!(handle.with(|e| e.display().inlays().len()), 0);
+    // A press elsewhere takes it first, then moves the caret.
+    ui.input(Input::Compose { text: "ん".into(), selection: None });
+    ui.frame(900.0, 700.0, 0.016);
+    ui.input(Input::PointerDown { x: start + 0.2 * cell, y: caret_y(&ui) });
+    ui.input(Input::PointerUp { x: start + 0.2 * cell, y: caret_y(&ui) });
+    ui.frame(900.0, 700.0, 0.016);
+    assert_eq!(handle.with(|e| (e.text(), e.newest().head)), ("let a = 仮名ん;\nnext".to_string(), 0));
+    // A read-only editor composes nothing.
+    handle.update(|e| e.set_read_only(true));
+    ui.input(Input::Compose { text: "x".into(), selection: None });
+    assert!(handle.with(|e| e.composing().is_none()));
+    assert!(ui.diagnostics().is_empty(), "{:?}", ui.diagnostics());
+}
+
+fn caret_y(ui: &Ui) -> f32 {
+    let [_, y, _, h] = ui.text_input_rect().unwrap();
+    y + h / 2.0
+}
+
+/// What assistive technology reads: the rows that show, where their
+/// characters stand, and the selection.
+#[test]
+fn the_editor_reads_as_text_with_its_selection() {
+    use secant::a11y::Bridge;
+    use secant::a11y::accesskit::{NodeId, Role as Kind};
+    let handle = EditorHandle::new(Editor::new(&format!("fn a() {{\n\tb中c\n}}\nfour\n{}", "more\n".repeat(20))));
+    handle.update(|e| {
+        e.set_viewport(Viewport { rows: 4, cols: 40 });
+        e.set_selections([3..14]);
+    });
+    let mut ui = ui_for(&handle);
+    let read = |ui: &Ui| {
+        let update = Bridge::new().update(ui).expect("a tree");
+        let (id, area) = update.nodes.iter().find(|(_, n)| n.role() == Kind::MultilineTextInput).expect("a text area").clone();
+        let nodes: std::collections::HashMap<NodeId, _> = update.nodes.into_iter().collect();
+        assert!(area.children().iter().all(|id| nodes[id].role() == Kind::TextRun), "the drawing inside {id:?} is not read again");
+        (area, nodes)
+    };
+    let (area, nodes) = read(&ui);
+    assert_eq!(area.label(), Some("Editor"));
+    let value = area.value().unwrap().to_string();
+    assert!(value.starts_with("fn a() {\n    b中c\n}\nfour"), "{value:?}");
+    let selection = area.text_selection().expect("a selection");
+    let run = |at: usize| area.children()[at];
+    assert_eq!((selection.anchor.node, selection.anchor.character_index), (run(0), 3));
+    // Byte 14 is after b and 中: four columns of tab, then two characters.
+    assert_eq!((selection.focus.node, selection.focus.character_index), (run(1), 6));
+    let cell = secant::text::mono_advance(13.0, 400.0).unwrap();
+    let widths = nodes[&run(1)].character_widths().unwrap();
+    assert!(widths.iter().zip([cell, cell, cell, cell, cell, 13.0, cell, 0.0]).all(|(w, wide)| (w - wide).abs() < 0.01), "{widths:?}");
+    // The second row's `b` is drawn where the run says it is.
+    let place = nodes[&run(1)].bounds().unwrap().x0 as f32 + nodes[&run(1)].character_positions().unwrap()[4];
+    let drawn = ui.scene().texts().find(|t| t.shaped.shown.starts_with('b')).expect("the row's text").origin[0];
+    assert!((place - drawn).abs() < 1.0, "{place} and {drawn}");
+    // Scrolled, the ends that are out of sight are the ends of what shows.
+    handle.update(|e| e.set_scroll_top(12.0));
+    handle.notify(&mut ui);
+    ui.frame(900.0, 700.0, 0.016);
+    let (area, _) = read(&ui);
+    assert!(area.value().unwrap().starts_with("more"), "{:?}", area.value());
+    let selection = area.text_selection().expect("a selection");
+    assert_eq!((selection.anchor.character_index, selection.focus.character_index), (0, 0));
+    assert_eq!(selection.focus.node, area.children()[0]);
+}
+
+/// Copy and paste go through the clipboard the host gave the `Ui`, like a
+/// field's, unless the editor has one of its own.
+#[test]
+fn copy_and_paste_use_the_uis_clipboard() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    #[derive(Clone, Default)]
+    struct Shared(Rc<RefCell<Option<String>>>);
+    impl Clipboard for Shared {
+        fn read(&mut self) -> Option<String> {
+            self.0.borrow().clone()
+        }
+        fn write(&mut self, text: String) {
+            *self.0.borrow_mut() = Some(text);
+        }
+    }
+    let handle = EditorHandle::new(Editor::new("one two\n"));
+    handle.update(|e| e.set_viewport(Viewport { rows: 5, cols: 40 }));
+    let mut ui = ui_for(&handle);
+    let system = Shared::default();
+    ui.set_clipboard(system.clone());
+    let (x, y) = ui.find_label("Editor").unwrap();
+    ui.input(Input::PointerDown { x, y });
+    ui.input(Input::PointerUp { x, y });
+    ui.frame(900.0, 700.0, 0.016);
+    let mut cmd = |c: char| {
+        ui.input(Input::KeyDown { key: Key::Char(c), modifiers: Modifiers::CMD, repeat: false });
+        ui.frame(900.0, 700.0, 0.016);
+    };
+    handle.update(|e| e.set_selections([0..3]));
+    cmd('c');
+    assert_eq!(system.0.borrow().as_deref(), Some("one"));
+    handle.update(|e| e.set_selections([4..7]));
+    cmd('x');
+    assert_eq!(system.0.borrow().as_deref(), Some("two"));
+    *system.0.borrow_mut() = Some("elsewhere".into());
+    cmd('v');
+    assert_eq!(handle.with(|e| e.text()), "one elsewhere\n");
+    // A picture on the clipboard is no text: not the last text again.
+    *system.0.borrow_mut() = None;
+    cmd('v');
+    assert_eq!(handle.with(|e| e.text()), "one elsewhere\n");
+    // Its own clipboard is the only one it touches.
+    let own = Shared::default();
+    handle.update(|e| {
+        e.set_clipboard(own.clone());
+        e.set_selections([0..3]);
+    });
+    cmd('c');
+    assert_eq!((own.0.borrow().as_deref(), system.0.borrow().as_deref()), (Some("one"), None));
+}
+
+/// Held past the bottom, a selection scrolls on by itself, faster further
+/// out; back inside, or let go, it stops.
+#[test]
+fn a_drag_held_past_the_edge_scrolls_on() {
+    let text = "a line\n".repeat(400);
+    let handle = EditorHandle::new(Editor::new(&text));
+    handle.update(|e| e.set_viewport(Viewport { rows: 10, cols: 40 }));
+    let mut ui = ui_for(&handle);
+    let [x, y, _, h] = labeled_rect(&ui, "Editor").unwrap();
+    let run = |ui: &mut Ui, frames: usize| {
+        let from = handle.with(|e| e.scroll_top());
+        for _ in 0..frames {
+            ui.frame(900.0, 700.0, 1.0 / 60.0);
+        }
+        handle.with(|e| e.scroll_top()) - from
+    };
+    ui.input(Input::PointerDown { x: x + 80.0, y: y + 30.0 });
+    ui.input(Input::PointerMove { x: x + 90.0, y: y + h + 20.0 });
+    let near = run(&mut ui, 60);
+    assert!((8.0..16.0).contains(&near), "240 points in a second: {near} rows");
+    let head = handle.with(|e| (e.newest().head, e.scroll_top()));
+    let last_row = head.1 + 9.0;
+    assert!((head.0 as f32 / 7.0 - last_row).abs() <= 1.5, "the selection reaches the last row that shows: {head:?}");
+    ui.input(Input::PointerMove { x: x + 90.0, y: y + h + 100.0 });
+    assert!(run(&mut ui, 60) > 3.0 * near, "faster further out");
+    ui.input(Input::PointerMove { x: x + 90.0, y: y + 60.0 });
+    run(&mut ui, 2);
+    assert_eq!(run(&mut ui, 30), 0.0, "inside it rests");
+    ui.input(Input::PointerMove { x: x + 90.0, y: y - 50.0 });
+    assert!(run(&mut ui, 30) < -5.0, "and up");
+    ui.input(Input::PointerUp { x: x + 90.0, y: y - 50.0 });
+    run(&mut ui, 2);
+    assert_eq!(run(&mut ui, 30), 0.0);
+    assert!(!ui.animating());
+    assert!(handle.with(|e| !e.newest().is_empty()));
 }

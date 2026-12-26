@@ -154,3 +154,45 @@ fn focus_falls_back_to_the_nearest_focusable_ancestor() {
     ui.frame(200.0, 100.0, DT);
     assert_eq!(take(&log), ["pane false"], "focus left the pane for outer");
 }
+
+/// While another window has the keyboard, focus stays, the field's caret is
+/// not drawn and asks for no frames, and only views that ask build again.
+#[test]
+fn an_inactive_window_keeps_focus_and_shows_no_caret() {
+    let builds = Rc::new(RefCell::new((Vec::new(), 0)));
+    let seen = builds.clone();
+    let mut ui = Ui::new(theme(), move |cx| {
+        let value = cx.state("value", String::new);
+        let (reads, plain) = (seen.clone(), seen.clone());
+        let reader = cx.memo("reader", (), move |cx, _| {
+            reads.borrow_mut().0.push(cx.window_active());
+            el().size(10.0, 10.0)
+        });
+        let other = cx.memo("other", (), move |_, _| {
+            plain.borrow_mut().1 += 1;
+            el().size(10.0, 10.0)
+        });
+        column().child(field(value).label("Name").width(200.0)).child(reader).child(other)
+    });
+    ui.frame(300.0, 200.0, 0.016);
+    let (x, y) = ui.find_label("Name").unwrap();
+    ui.input(Input::PointerDown { x, y });
+    ui.input(Input::PointerUp { x, y });
+    ui.settle(300.0, 200.0, 0.016, 50);
+    let quads = |ui: &Ui| ui.scene().quads().count();
+    let shown = quads(&ui);
+    assert!(ui.wake_in().is_some(), "the caret blinks");
+    ui.set_window_active(false);
+    ui.settle(300.0, 200.0, 0.016, 50);
+    assert_eq!(quads(&ui), shown - 1, "no caret");
+    assert_eq!(ui.wake_in(), None, "and nothing to wake for");
+    assert!(ui.text_input_rect().is_some(), "it still has focus");
+    ui.set_window_active(false);
+    assert!(!ui.animating(), "nothing new was said");
+    ui.set_window_active(true);
+    ui.frame(300.0, 200.0, 0.016);
+    assert_eq!(quads(&ui), shown);
+    let builds = builds.borrow();
+    assert_eq!(builds.0, [true, false, true]);
+    assert_eq!(builds.1, 1, "a view that does not ask is reused");
+}

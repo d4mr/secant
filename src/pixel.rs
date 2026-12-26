@@ -9,7 +9,9 @@
 //! - **Rect edges** ([`snap_rect`]): each edge rounds to the nearest device
 //!   pixel boundary independently (not origin + rounded size), so two rects
 //!   that share an edge in points share it in pixels: no seam, no overlap,
-//!   at any scale. Clip rects snap the same way.
+//!   at any scale. Clip rects snap the same way. A side shorter than a
+//!   device pixel is one pixel or none by its length alone (half a pixel is
+//!   none), never by where it is: of a list's thin lines, all show.
 //! - **Stroke widths** ([`snap_stroke`]): a border's width rounds to whole
 //!   device pixels, never below one, so a 1 pt border is 1 px at 1x, 1 px
 //!   at 1.25x, 1 px at 1.5x, 2 px at 2x and 3 px at 3x.
@@ -17,6 +19,8 @@
 //! - **Midpoints** ([`round_half_toward_zero`]): a value exactly halfway
 //!   between two device pixels rounds toward zero, for edges and strokes
 //!   alike: a 1 pt line at 1.5x is one pixel, not two.
+//! - **Icons**: edge by edge like rects, so an icon drawn to meet a box
+//!   does, at any scale.
 //! - **Text** ([`glyph_origin`]): the baseline rounds to a whole device
 //!   pixel; the horizontal origin keeps a quarter-pixel phase (glyphs are
 //!   rasterized at four horizontal subpixel positions) so spacing stays
@@ -53,11 +57,10 @@ pub fn snap_rect(rect: [f32; 4], offset: [f32; 2], scale: f32) -> [f32; 4] {
     }
     let [tx, ty] = offset;
     let round = |v: f32, t: f32| round_half_toward_zero((v + t) * scale) / scale - t;
-    let x0 = round(rect[0], tx);
-    let y0 = round(rect[1], ty);
-    let x1 = round(rect[0] + rect[2], tx);
-    let y1 = round(rect[1] + rect[3], ty);
-    [x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)]
+    let side = |from: f32, length: f32, t: f32| {
+        if length * scale < 1.0 { round(length, 0.0).max(0.0) } else { round(from + length, t) - round(from, t) }
+    };
+    [round(rect[0], tx), round(rect[1], ty), side(rect[0], rect[2], tx), side(rect[1], rect[3], ty)]
 }
 
 /// A stroke `width` in points snapped to whole device pixels (at least one

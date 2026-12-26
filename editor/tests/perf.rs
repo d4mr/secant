@@ -254,6 +254,26 @@ fn gate_five_megabyte_line() {
 // --- Debug smoke versions ----------------------------------------------------
 
 #[test]
+#[ignore]
+fn gate_view_build() {
+    let handle = EditorHandle::new(Editor::new(&rust_source(1000)).with_language(Language::Rust));
+    handle.update(|e| e.set_viewport(Viewport { rows: 60, cols: 100 }));
+    let view = handle.clone();
+    let theme = ThemeSpec { seed: Seed::new(0.22, 0.5, 265.0), appearance: Appearance::Dark };
+    let mut ui = Ui::new(theme, move |cx| editor_with(cx, &view, &EditorStyle::default()));
+    ui.frame(1000.0, 1300.0, 0.0);
+    let mut times = Vec::new();
+    for i in 0..600 {
+        handle.update(|e| e.set_selections([40 + i..90 + i]));
+        handle.notify(&mut ui);
+        times.push(time(|| ui.frame(1000.0, 1300.0, 0.016)).1);
+    }
+    let (mean, median, p99) = summary(&times[100..]);
+    println!("60 rows built and drawn again: mean {mean:.4} ms, median {median:.4} ms, p99 {p99:.4} ms");
+    assert!(median < 4.0, "{median:.3} ms");
+}
+
+#[test]
 fn smoke_open() {
     let (model, _, frame) = open(20_000, true);
     assert!(model + frame < Duration::from_secs(5));

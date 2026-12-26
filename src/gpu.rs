@@ -79,8 +79,10 @@ use crate::scene::{
 };
 use crate::text::GlyphRun;
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 mod io_surface;
+#[cfg(target_os = "ios")]
+mod coretext;
 
 const ATLAS_INITIAL: u32 = 512;
 const ATLAS_SIZE: u32 = 2048;
@@ -297,7 +299,7 @@ impl Atlas {
 }
 
 /// Bitmaps in an RGBA atlas, each stored at the power-of-two reduction
-/// nearest above the size it is drawn at. Grown lazily from 0 -> 512 -> 1024 -> 2048;
+/// nearest above the size it is drawn at. Doubled as it fills, from 512 to 2048;
 /// once full at max size, emptied and refilled with what the frame draws.
 struct ImageAtlas {
     size: u32,
@@ -638,9 +640,9 @@ pub struct Renderer {
     textures: HashMap<u64, wgpu::BindGroup>,
     /// The `IOSurface`s each host texture showed lately, where it shows one:
     /// the one bound now is last.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     io_surfaces: HashMap<u64, Vec<io_surface::Imported>>,
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     io_surface_imports: u64,
     atlas_texture: Option<wgpu::Texture>,
     atlas: Atlas,
@@ -921,9 +923,9 @@ impl Renderer {
             glyph_bind,
             image_bind,
             textures: HashMap::new(),
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             io_surfaces: HashMap::new(),
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             io_surface_imports: 0,
             atlas_texture: None,
             atlas: Atlas::new(),
@@ -975,6 +977,24 @@ impl Renderer {
         self.region = None;
     }
 
+    /// [`trim`](Renderer::trim), and let go of the glyphs and pictures kept
+    /// for the frames to come: up to 4 MB of glyphs twice over (on the GPU
+    /// and off it) and 16 MB of pictures. The next frame puts back what it
+    /// shows, which costs it the time to rasterize its glyphs again.
+    pub fn release(&mut self) {
+        self.trim();
+        self.glyph_bind = self.pipes.blank_bind.clone();
+        self.image_bind = self.pipes.blank_bind.clone();
+        self.atlas_texture = None;
+        self.atlas = Atlas::new();
+        self.images.size = 0;
+        self.images.texture = None;
+        self.images.shelves = Shelves::new(0);
+        self.images.slots.clear();
+        self.scaler = ScaleContext::new();
+        self.binds = None;
+    }
+
     /// Draw every primitive over its whole box, as if nothing inside it
     /// could be left out (borders and knockout shadows are drawn as rings
     /// around the part they leave as it is). For tests that the rings
@@ -1003,7 +1023,7 @@ impl Renderer {
     /// no view yet draws nothing.
     pub fn set_texture(&mut self, device: &wgpu::Device, texture: &ExternalTexture, view: &wgpu::TextureView) {
         self.textures.insert(texture.id(), texture_bind(device, &self.pipes.effect_layout, view));
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         self.io_surfaces.remove(&texture.id());
     }
 
@@ -1012,7 +1032,7 @@ impl Renderer {
     /// using them are done on the GPU.
     pub fn remove_texture(&mut self, texture: &ExternalTexture) {
         self.textures.remove(&texture.id());
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         self.io_surfaces.remove(&texture.id());
     }
 
@@ -1055,6 +1075,8 @@ impl Renderer {
                 None => {
                     let rendered = if glyph == 0 {
                         Some(missing_glyph(size))
+                    } else if let Some(image) = apple_glyph(&run.font, glyph, size, &run.coords, bin / SUBPIXEL_BINS) {
+                        image
                     } else {
                         FontRef::from_index(run.font.data.data(), run.font.index as usize).and_then(|font| {
                             let mut scaler = self
@@ -1145,7 +1167,10 @@ impl Renderer {
                 inst.p0 = texels.map(|v| v as f32);
                 inst.p2 = rect;
                 // A color glyph fades as a whole, by where its middle is.
-                let faded = fade.map_or(1.0, |[a, b]| ((b - (rect[0] + rect[2] * 0.5)) / (b - a).max(1e-3)).clamp(0.0, 1.0));
+                let faded = fade.map_or(1.0, |[a, b]| {
+                    let way = if b < a { -1.0 } else { 1.0 };
+                    (way * (b - (rect[0] + rect[2] * 0.5)) / (way * (b - a)).max(1e-3)).clamp(0.0, 1.0)
+                });
                 inst.color = [0.0, 0.0, 0.0, color[3] * faded];
                 self.insts.push(inst);
             }
@@ -1158,12 +1183,18 @@ impl Renderer {
     fn place_vector(&mut self, draw: &crate::scene::VectorDraw, scale: f32) -> bool {
         use swash::zeno::{Cap, Command, Fill, Join, Mask, Stroke, Transform};
         let [x, y, w, h] = draw.rect;
-        // On whole device pixels, like glyphs: a pure translation is folded
-        // in first.
+        // On whole device pixels, edge by edge as a box's are, so an icon
+        // meets the boxes beside it: a pure translation is folded in first.
         let snapped = draw.xf.is_translation();
         let (ox, oy, xf) = if snapped { (x + draw.xf.0[4], y + draw.xf.0[5], Affine::IDENTITY) } else { (x, y, draw.xf) };
-        let (left, top) = ((ox * scale).round(), (oy * scale).round());
-        let (dw, dh) = ((w * scale).round(), (h * scale).round());
+        let edges = |at: f32, size: f32| {
+            let (start, across) = (crate::pixel::round_half_toward_zero(at * scale), size * scale);
+            // A size of whole pixels stays it wherever the icon goes: the
+            // two edges' own rounding errors have no say.
+            let whole = across.round();
+            if (across - whole).abs() < 1e-3 { (start, whole) } else { (start, crate::pixel::round_half_toward_zero((at + size) * scale) - start) }
+        };
+        let ((left, dw), (top, dh)) = (edges(ox, w), edges(oy, h));
         if !(dw >= 1.0 && dh >= 1.0 && left.is_finite() && top.is_finite()) {
             return true;
         }
@@ -1272,6 +1303,13 @@ impl Renderer {
         let effects = mode != Mode::Direct;
         self.insts.clear();
         self.stats_missing = 0;
+        // Clips around clips come first, never drawn: an instance's clip
+        // names the one around it by its place here.
+        for clip in &scene.clips {
+            let mut inst = Inst::default();
+            clip_inputs(&mut inst, clip, scale);
+            self.insts.push(inst);
+        }
         self.gstops.clear();
         self.params.clear();
         self.calls.clear();
@@ -2531,15 +2569,18 @@ fn base(rect: [f32; 4], radii: [f32; 4], squircle: bool, xf: Affine, clip: Optio
         ..Inst::default()
     };
     if let Some(clip) = clip {
-        let inverse = clip.xf.inverse();
-        let [a, b, c, d, tx, ty] = inverse.0;
-        inst.clip_rect = snap(clip.rect, &clip.xf, scale);
-        inst.clip_radii = clip.radii;
-        inst.clip0 = [a, b, c, d];
-        let flags = 1 | if clip.squircle { 2 } else { 0 };
-        inst.clip1 = [tx, ty, flags as f32, scale * clip.xf.scale_factor()];
+        clip_inputs(&mut inst, &clip, scale);
     }
     inst
+}
+
+fn clip_inputs(inst: &mut Inst, clip: &Clip, scale: f32) {
+    let [a, b, c, d, tx, ty] = clip.xf.inverse().0;
+    inst.clip_rect = snap(clip.shape, &clip.xf, scale);
+    inst.clip_radii = clip.radii;
+    inst.clip0 = [a, b, c, d];
+    let flags = 1 | if clip.squircle { 2 } else { 0 } | clip.outer << 2;
+    inst.clip1 = [tx, ty, flags as f32, scale * clip.xf.scale_factor()];
 }
 
 fn gradient_inputs(inst: &mut Inst, gradient: &GradientRef) {
@@ -2584,6 +2625,18 @@ impl Image {
         writer.write_image_data(&self.rgba).map_err(|e| e.to_string())
     }
 }
+/// Emoji strikes and outlines in formats of Apple's own, which CoreText
+/// draws. The outer `None`: the face is one swash can draw.
+#[cfg(target_os = "ios")]
+fn apple_glyph(font: &parley::FontData, glyph: u32, size: f32, coords: &[i16], shift: f32) -> Option<Option<swash::scale::image::Image>> {
+    coretext::draws(font).then(|| coretext::glyph(font, glyph, size, coords, shift))
+}
+
+#[cfg(not(target_os = "ios"))]
+fn apple_glyph(_: &parley::FontData, _: u32, _: f32, _: &[i16], _: f32) -> Option<Option<swash::scale::image::Image>> {
+    None
+}
+
 /// Render `scene` offscreen on a transparent background and read it back.
 /// `width` and `height` are logical pixels; the image is `scale` times larger.
 pub fn snapshot(scene: &Scene, width: f32, height: f32, scale: f32) -> Result<Image, String> {
@@ -2605,6 +2658,38 @@ pub struct GpuContext {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pipelines: std::sync::Arc<std::sync::Mutex<HashMap<wgpu::TextureFormat, std::sync::Arc<Pipelines>>>>,
+    health: std::sync::Arc<Health>,
+}
+
+/// What went wrong on a device ([`Surface::take_failure`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GpuFailure {
+    pub message: String,
+    /// The device is gone: nothing drawn with it will show. Make a new
+    /// [`GpuContext`], and the surfaces on it anew. Otherwise only the
+    /// frames under way were lost, and the next one is drawn in full.
+    pub lost: bool,
+}
+
+/// What a device's callbacks, which come on any thread, say of it.
+#[derive(Debug, Default)]
+struct Health {
+    lost: std::sync::atomic::AtomicBool,
+    failed: std::sync::Mutex<Option<String>>,
+}
+
+impl Health {
+    fn fail(&self, message: String, lost: bool) {
+        if lost {
+            self.lost.store(true, std::sync::atomic::Ordering::Release);
+        }
+        // The first says why; the rest follow from it.
+        self.failed.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(message);
+    }
+
+    fn lost(&self) -> bool {
+        self.lost.load(std::sync::atomic::Ordering::Acquire)
+    }
 }
 
 impl GpuContext {
@@ -2615,17 +2700,41 @@ impl GpuContext {
             .map_err(|e| format!("no GPU adapter: {e}"))?;
         // Timestamps, where the adapter has them, for the GPU time of a
         // presented frame (`PresentTiming::gpu`).
-        let descriptor =
-            wgpu::DeviceDescriptor { required_features: adapter.features() & wgpu::Features::TIMESTAMP_QUERY, ..Default::default() };
+        let descriptor = wgpu::DeviceDescriptor {
+            required_features: adapter.features() & wgpu::Features::TIMESTAMP_QUERY,
+            // The iOS simulator's Metal passes one value fewer between
+            // shader stages than the default asks for; Secant passes three.
+            required_limits: wgpu::Limits::default().or_worse_values_from(&adapter.limits()),
+            ..Default::default()
+        };
         let (device, queue) =
             pollster::block_on(adapter.request_device(&descriptor)).map_err(|e| format!("no GPU device: {e}"))?;
-        Ok(GpuContext { instance, adapter, device, queue, pipelines: Default::default() })
+        Ok(GpuContext { instance, adapter, device, queue, pipelines: Default::default(), health: Default::default() })
+    }
+
+    /// Go on when the device fails or is lost, where wgpu would panic:
+    /// [`Surface::take_failure`] says so instead. For a host that can draw
+    /// again; it takes the device's two error callbacks.
+    pub fn outlive_errors(&self) {
+        let health = self.health.clone();
+        self.device.set_device_lost_callback(move |reason, message| {
+            if reason != wgpu::DeviceLostReason::Destroyed {
+                health.fail(format!("the GPU device was lost: {message}"), true);
+            }
+        });
+        let health = self.health.clone();
+        self.device.on_uncaptured_error(std::sync::Arc::new(move |error: wgpu::Error| health.fail(error.to_string(), false)));
+    }
+
+    /// Whether the device is gone ([`GpuFailure::lost`]).
+    pub fn is_lost(&self) -> bool {
+        self.health.lost()
     }
 
     /// Use the host's own device. `adapter` and `instance` must be the ones
     /// `device` came from: surfaces ask them what they support.
     pub fn from_parts(instance: wgpu::Instance, adapter: wgpu::Adapter, device: wgpu::Device, queue: wgpu::Queue) -> Self {
-        GpuContext { instance, adapter, device, queue, pipelines: Default::default() }
+        GpuContext { instance, adapter, device, queue, pipelines: Default::default(), health: Default::default() }
     }
 
     /// Whether two contexts share one device.
@@ -2996,7 +3105,7 @@ impl Headless {
     /// # Safety
     /// `surface` must be null (an error) or a valid `IOSurfaceRef` for the
     /// length of this call.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub unsafe fn set_io_surface(
         &mut self,
         texture: &ExternalTexture,
@@ -3007,7 +3116,7 @@ impl Headless {
     }
 
     /// See [`Renderer::io_surface_imports`].
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     #[doc(hidden)]
     pub fn io_surface_imports(&self) -> u64 {
         self.renderer.io_surface_imports()
@@ -3196,6 +3305,10 @@ pub struct Surface {
     /// Frames go to the host's layer directly, never through wgpu's
     /// swapchain: every present then reports when it reached the glass.
     direct: bool,
+    /// Direct presents whose GPU work is not done.
+    in_flight: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(target_vendor = "apple")]
+    last_commit: Option<objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLCommandBuffer>>>,
 }
 
 /// Metal finishes a drawable asynchronously, including dropped frames.
@@ -3528,6 +3641,9 @@ impl Surface {
             presents: 0,
             presented: Default::default(),
             direct: false,
+            in_flight: Default::default(),
+            #[cfg(target_vendor = "apple")]
+            last_commit: None,
         })
     }
 
@@ -3542,6 +3658,47 @@ impl Surface {
         self.history.clear();
         self.copies.clear();
         self.shown = false;
+    }
+
+    /// [`trim`](Surface::trim) and everything else it can draw again from
+    /// the next scene ([`Renderer::release`]): when the system runs out of
+    /// memory, or the host leaves the screen for longer.
+    pub fn release(&mut self) {
+        self.trim();
+        self.renderer.release();
+        self.overlay = None;
+        self.merged = Scene::default();
+    }
+
+    /// What failed on the GPU since the last call. The frame kept from
+    /// before is not trusted any more: the next present draws all of it.
+    /// wgpu's own errors are among them only after
+    /// [`GpuContext::outlive_errors`].
+    pub fn take_failure(&mut self) -> Option<GpuFailure> {
+        let message = self.context.health.failed.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+        self.trim();
+        Some(GpuFailure { message, lost: self.context.is_lost() })
+    }
+
+    /// Frames handed to the GPU that it has not finished (0 where they go
+    /// through wgpu's swapchain). When it reaches the layer's drawables less
+    /// one, the next present would wait on this thread for a drawable: a
+    /// host that skips the tick instead keeps up with its input.
+    pub fn frames_in_flight(&self) -> usize {
+        self.in_flight.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Return once the system has scheduled every frame presented so far.
+    /// An iOS host calls it before it returns from its notice of going to the
+    /// background: work scheduled later is refused, and the app may be ended
+    /// for it. Short, and nothing when no frame is under way.
+    #[cfg(target_vendor = "apple")]
+    pub fn wait_until_scheduled(&mut self) {
+        use objc2_metal::MTLCommandBuffer;
+        // The queue schedules in order, so the last stands for all.
+        if let Some(buffer) = self.last_commit.take() {
+            buffer.waitUntilScheduled();
+        }
     }
 
     /// Change how frames reach the display. Settings the surface cannot
@@ -3593,6 +3750,25 @@ impl Surface {
         }
     }
 
+    /// Present the next frames in step with Core Animation's transaction, or
+    /// stop: [`Pacing::transaction`] for as long as a frame has to land with
+    /// the host's own layer changes (a view moving behind a `.cut()`). Unlike
+    /// [`Surface::set_pacing`] it drops nothing already drawn, so a host may
+    /// switch it from frame to frame. Only on a layer of the host's.
+    #[cfg(target_vendor = "apple")]
+    pub fn set_transaction(&mut self, on: bool) {
+        if self.direct
+            && self.pacing.transaction != on
+            && let Some(layer) = &self.layer
+        {
+            self.pacing.transaction = on;
+            if let Ok(mut log) = self.presented.lock() {
+                log.pending.clear();
+            }
+            layer.setPresentsWithTransaction(on);
+        }
+    }
+
     /// How frames reach the display.
     pub fn pacing(&self) -> Pacing {
         self.pacing
@@ -3619,7 +3795,7 @@ impl Surface {
     /// # Safety
     /// `surface` must be null (an error) or a valid `IOSurfaceRef` for the
     /// length of this call.
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub unsafe fn set_io_surface(
         &mut self,
         texture: &ExternalTexture,
@@ -3833,7 +4009,9 @@ impl Surface {
         at: Option<f64>,
         mut given: Option<objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_quartz_core::CAMetalDrawable>>>,
     ) -> bool {
-        use objc2_metal::{MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLDrawable, MTLOrigin, MTLSize, MTLTexture};
+        /// `MTLCommandBufferErrorAccessRevoked` and `..DeviceRemoved`.
+        const GONE: [isize; 2] = [4, 11];
+        use objc2_metal::{MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLDrawable, MTLOrigin, MTLSize, MTLTexture};
         use objc2_quartz_core::CAMetalDrawable;
         let started = crate::clock::Instant::now();
         // Cleared until this frame is presented, so one that fails on the
@@ -3924,21 +4102,44 @@ impl Surface {
             } }
             blit.endEncoding();
             let shown: &objc2::runtime::ProtocolObject<dyn MTLDrawable> = objc2::runtime::ProtocolObject::from_ref(&*drawable);
-            // When the frame actually reaches the glass (0: never shown).
             self.presents += 1;
-            let (frame, sink) = (self.presents, self.presented.clone());
-            if let Some(budget) = self.transaction_budget() && let Ok(mut log) = sink.lock() {
-                log.submitted(frame, crate::clock::Instant::now(), budget);
+            // The iOS simulator's drawables cannot say when they were shown.
+            // SAFETY: every Objective-C object answers this.
+            let tells: bool = unsafe { objc2::msg_send![shown, respondsToSelector: objc2::sel!(addPresentedHandler:)] };
+            if tells {
+                // When the frame actually reaches the glass (0: never shown).
+                let (frame, sink) = (self.presents, self.presented.clone());
+                if let Some(budget) = self.transaction_budget() && let Ok(mut log) = sink.lock() {
+                    log.submitted(frame, crate::clock::Instant::now(), budget);
+                }
+                let handler = block2::RcBlock::new(move |drawable: std::ptr::NonNull<objc2::runtime::ProtocolObject<dyn MTLDrawable>>| {
+                    // SAFETY: Metal hands the handler the drawable it was added to.
+                    let at = unsafe { drawable.as_ref() }.presentedTime();
+                    if let Ok(mut sink) = sink.lock() {
+                        sink.finished(frame, at);
+                    }
+                });
+                // SAFETY: the block lives as long as Metal keeps it (it copies it).
+                unsafe { shown.addPresentedHandler(block2::RcBlock::as_ptr(&handler)) };
             }
-            let handler = block2::RcBlock::new(move |drawable: std::ptr::NonNull<objc2::runtime::ProtocolObject<dyn MTLDrawable>>| {
-                // SAFETY: Metal hands the handler the drawable it was added to.
-                let at = unsafe { drawable.as_ref() }.presentedTime();
-                if let Ok(mut sink) = sink.lock() {
-                    sink.finished(frame, at);
+            let (health, in_flight) = (self.context.health.clone(), self.in_flight.clone());
+            in_flight.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            let done = block2::RcBlock::new(move |buffer: std::ptr::NonNull<objc2::runtime::ProtocolObject<dyn MTLCommandBuffer>>| {
+                in_flight.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                // SAFETY: Metal hands the handler the buffer it was added to.
+                let buffer = unsafe { buffer.as_ref() };
+                if buffer.status() == MTLCommandBufferStatus::Error {
+                    // SAFETY: an NSError's code, or 0 of nil.
+                    let code: isize = unsafe {
+                        let error: *mut objc2::runtime::AnyObject = objc2::msg_send![buffer, error];
+                        if error.is_null() { 0 } else { objc2::msg_send![error, code] }
+                    };
+                    health.fail(format!("the GPU did not finish a frame (MTLCommandBufferError {code})"), GONE.contains(&code));
                 }
             });
             // SAFETY: the block lives as long as Metal keeps it (it copies it).
-            unsafe { shown.addPresentedHandler(block2::RcBlock::as_ptr(&handler)) };
+            unsafe { buffer.addCompletedHandler(block2::RcBlock::as_ptr(&done)) };
+            self.last_commit = Some(buffer.clone());
             if self.pacing.transaction {
                 // Committed and scheduled first; then presented from here,
                 // inside the current Core Animation transaction.
@@ -4009,9 +4210,10 @@ impl Surface {
 
     /// Whether the host window is currently occluded off-screen (macOS
     /// `NSWindowOcclusionStateVisible == 0`), in which case `nextDrawable`
-    /// would stall or be skipped.
+    /// would stall or be skipped. iOS windows are never: a host there stops
+    /// drawing when its app goes to the background.
     pub fn is_occluded(&self) -> bool {
-        #[cfg(target_vendor = "apple")]
+        #[cfg(target_os = "macos")]
         {
             use objc2::runtime::AnyObject;
             let Some(layer) = self.layer.as_ref() else {
@@ -4079,6 +4281,63 @@ impl Surface {
 #[cfg(all(test, target_vendor = "apple"))]
 mod tests {
     use super::*;
+
+    /// A layer no window shows: it has drawables all the same.
+    fn surface(context: &GpuContext) -> (objc2::rc::Retained<objc2_quartz_core::CAMetalLayer>, Surface) {
+        let layer = objc2_quartz_core::CAMetalLayer::new();
+        let at = objc2::rc::Retained::as_ptr(&layer).cast_mut().cast();
+        // SAFETY: a CAMetalLayer, returned beside the surface.
+        let surface = unsafe { Surface::from_core_animation_layer_in(context, at, 64, 64) }.expect("a surface");
+        (layer, surface)
+    }
+
+    fn words() -> Scene {
+        use crate::prelude::*;
+        let mut ui = Ui::new(ThemeSpec { seed: Seed::new(0.3, 0.6, 265.0), appearance: Appearance::Light }, |_| {
+            text("Ab").font_size(20.0)
+        });
+        ui.frame(64.0, 64.0, 0.0);
+        ui.scene().clone()
+    }
+
+    #[test]
+    fn memory_given_back_is_filled_again_by_the_next_frame() {
+        let mut headless = Headless::new().expect("a GPU");
+        let scene = words();
+        let before = headless.render(&scene, 64.0, 64.0, 2.0).unwrap().rgba;
+        assert!(headless.renderer.atlas.size > 0 && before.iter().any(|v| *v > 0));
+        headless.renderer.release();
+        assert_eq!((headless.renderer.atlas.size, headless.renderer.atlas.pixels.len()), (0, 0));
+        assert_eq!(headless.render(&scene, 64.0, 64.0, 2.0).unwrap().rgba, before);
+    }
+
+    #[test]
+    fn frames_in_flight_come_down_and_a_failure_draws_the_whole_frame_again() {
+        let context = GpuContext::new().expect("a GPU");
+        context.outlive_errors();
+        let (_layer, mut surface) = surface(&context);
+        let scene = words();
+        assert!(surface.present(&scene, 1.0));
+        surface.wait_until_scheduled();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while surface.frames_in_flight() > 0 && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(surface.frames_in_flight(), 0);
+        assert_eq!(surface.take_failure(), None);
+
+        // A mistake no host should make, in place of one the GPU makes.
+        let _ = context.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: u64::MAX / 2, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false });
+        let failure = surface.take_failure().expect("said, not a panic");
+        assert!(!failure.lost && !failure.message.is_empty());
+        assert_eq!(surface.take_failure(), None);
+        assert!(surface.present(&scene, 1.0));
+        assert_eq!(surface.drawn(), Drawn::All);
+
+        context.health.fail("gone".into(), true);
+        assert_eq!(surface.take_failure(), Some(GpuFailure { message: "gone".into(), lost: true }));
+        assert!(context.is_lost());
+    }
 
     #[test]
     fn transaction_capacity_follows_drawables_and_retires_out_of_order() {

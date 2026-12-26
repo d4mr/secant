@@ -42,6 +42,59 @@ pub enum Input {
     Compose { text: String, selection: Option<(usize, usize)> },
     /// Final text: typed characters, an accepted composition, dictation.
     Commit { text: String },
+    /// A finger on a touch screen. Send every finger, with the coalesced
+    /// samples in order; pointer input is not sent for the same finger.
+    Touch(Touch),
+}
+
+/// One sample of one finger, in logical pixels from the surface's top-left.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Touch {
+    /// The same for every sample of one finger, from `Began` to `Ended` or
+    /// `Cancelled`, and different from every other finger on the glass.
+    pub id: u64,
+    pub phase: TouchPhase,
+    pub x: f32,
+    pub y: f32,
+    /// When the finger was there, in seconds on the clock
+    /// `CACurrentMediaTime`, `UITouch.timestamp` and `CADisplayLink` share.
+    /// Velocity is measured with it, so it is the sample's own time, not the
+    /// time it was delivered.
+    pub time: f64,
+    /// Where the host expects the finger to be by the next frame
+    /// (`UIEvent.predictedTouches`). Only drawing may use it; decisions and
+    /// velocity never do.
+    pub predicted: Option<(f32, f32)>,
+}
+
+impl Touch {
+    /// A sample with no prediction.
+    pub fn new(id: u64, phase: TouchPhase, x: f32, y: f32, time: f64) -> Touch {
+        Touch { id, phase, x, y, time, predicted: None }
+    }
+}
+
+/// Whose the fingers on the glass are ([`Ui::touch_claim`](crate::Ui::touch_claim)).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TouchClaim {
+    /// Nothing of Secant's wants them (any more).
+    #[default]
+    Free,
+    /// Something could still have them: a tap, a scroll that has not begun.
+    Undecided,
+    /// Something has them: a scroll area moves, a gesture began.
+    Taken,
+}
+
+/// Where a finger is in its touch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TouchPhase {
+    Began,
+    Moved,
+    Ended,
+    /// The system took the touch away (a call, a system edge gesture): what
+    /// it started is undone, never completed.
+    Cancelled,
 }
 
 /// Where a scroll event is in its gesture.

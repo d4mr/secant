@@ -9,7 +9,7 @@
 use super::language::{Language, Spec};
 
 /// What a span of text is, by the role it plays. Mapped to inks by
-/// [`crate::theme::SyntaxInk::for_highlight`].
+/// [`crate::theme::theme::ink_for`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Highlight {
     Plain,

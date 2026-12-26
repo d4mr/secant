@@ -12,19 +12,20 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use secant::prelude::*;
-use secant::text::{Font, Span, TextAlign, mono_advance, shape_line_in};
+use secant::text::{Font, ShapedText, Span, TextAlign, byte_at, mono_advance, shape_line_in, shape_rich_line};
 use secant::theme::Theme;
 use secant::vector::Icon;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthChar;
 
+use crate::edge::EdgeDrag;
 use crate::markdown::layout::{
-    BlockCaches, BlockLayout, CELL_PAD, Caches, CodeItem, Deco, Item, MarkdownStyle, TableItem, TextItem, draw_spans, layout,
-    measure, nth_code, nth_table,
+    BlockCaches, BlockLayout, CELL_PAD, Caches, CodeItem, Item, MarkdownStyle, TableItem, TextItem, chips, layout, nth_code, nth_table,
+    spans,
 };
 use crate::markdown::model::{Align, Markdown};
 use crate::syntax::Highlight;
-use crate::theme::{SyntaxInk, Wash};
+use crate::theme::{SyntaxInk, Wash, ink_for};
 
 /// A shared model every markdown view reads; bumping it rebuilds them.
 #[derive(Clone, Default)]
@@ -43,7 +44,39 @@ struct Placed {
     block: usize,
     rect: [f32; 4],
     plain: usize,
-    xs: Vec<f32>,
+    carets: Carets,
+}
+
+/// Where the carets of something placed are, from its top-left.
+#[derive(Clone, Debug)]
+enum Carets {
+    /// Of one line, by byte.
+    Line(Vec<f32>),
+    /// Of wrapped text, `line_h` from one line to the next.
+    Text { shaped: Rc<ShapedText>, line_h: f32 },
+}
+
+impl Carets {
+    /// The byte of the caret nearest a point.
+    fn nearest(&self, x: f32, y: f32) -> usize {
+        match self {
+            Carets::Line(xs) => {
+                let away = |i: &usize| (xs[*i] - x).abs();
+                (0..xs.len()).min_by(|a, b| away(a).total_cmp(&away(b))).unwrap_or(0)
+            }
+            Carets::Text { shaped, line_h } => {
+                let line = ((y / line_h).max(0.0) as usize).min(shaped.lines.len().saturating_sub(1));
+                shaped.lines.get(line).map_or(0, |[top, height]| byte_at(shaped, x, top + height / 2.0))
+            }
+        }
+    }
+
+    fn end(&self) -> usize {
+        match self {
+            Carets::Line(xs) => xs.len().saturating_sub(1),
+            Carets::Text { shaped, .. } => shaped.shown.len(),
+        }
+    }
 }
 
 struct Inner {
@@ -59,6 +92,7 @@ struct Inner {
     view_h: f32,
     sel: Option<(Pos, Pos)>,
     pressed: bool,
+    edge: EdgeDrag,
     placed: Vec<Placed>,
     hscroll: HashMap<(usize, usize), f32>,
     copied: Option<(usize, usize)>,
@@ -98,6 +132,7 @@ impl MarkdownHandle {
             view_h: 0.0,
             sel: None,
             pressed: false,
+            edge: EdgeDrag::default(),
             placed: Vec::new(),
             hscroll: HashMap::new(),
             copied: None,
@@ -254,6 +289,8 @@ impl MarkdownHandle {
         if !inner.pressed {
             return;
         }
+        let height = inner.view_h;
+        let (x, y) = inner.edge.moved(x, y, height);
         if let (Some(p), Some((anchor, _))) = (inner.hit(x, y), inner.sel) {
             inner.sel = Some((anchor, p));
         }
@@ -262,9 +299,21 @@ impl MarkdownHandle {
     pub fn pointer_up(&self) {
         let mut inner = self.0.borrow_mut();
         inner.pressed = false;
+        inner.edge = EdgeDrag::default();
         if inner.sel.is_some_and(|(a, b)| a == b) {
             inner.sel = None;
         }
+    }
+
+    /// While a selection is held past the view's edge: scroll on, and take
+    /// the selection to what the last build drew there.
+    fn edge_scroll(&self, now: f64) {
+        let mut inner = self.0.borrow_mut();
+        let height = inner.view_h;
+        let Some((dy, (x, y))) = inner.edge.step(now, height) else { return };
+        inner.scroll_by(dy);
+        drop(inner);
+        self.pointer_drag(x, y);
     }
 }
 
@@ -419,22 +468,14 @@ impl Inner {
             .filter(|p| row(p))
             .min_by(|a, b| dx(a).total_cmp(&dx(b)))
             .or_else(|| self.placed.iter().min_by(|a, b| (dy(a), dx(a)).partial_cmp(&(dy(b), dx(b))).unwrap_or(std::cmp::Ordering::Equal)))?;
-        let lx = x - best.rect[0];
-        let mut k = 0;
-        let mut d = f32::INFINITY;
-        for (i, &e) in best.xs.iter().enumerate() {
-            let dd = (e - lx).abs();
-            if dd < d {
-                d = dd;
-                k = i;
-            }
-        }
-        // Past the end of a line above the pointer: its end.
-        if y >= best.rect[1] + best.rect[3] {
-            k = best.xs.len().saturating_sub(1);
+        // Past the end of what is above the pointer: its end.
+        let k = if y >= best.rect[1] + best.rect[3] {
+            best.carets.end()
         } else if y < best.rect[1] {
-            k = 0;
-        }
+            0
+        } else {
+            best.carets.nearest(x - best.rect[0], y - best.rect[1])
+        };
         Some(Pos { block: best.block, offset: best.plain + k })
     }
 
@@ -471,9 +512,17 @@ pub fn markdown_with(cx: &mut Cx, handle: &MarkdownHandle, style: &MarkdownStyle
 
 fn view(cx: &mut Cx, handle: &MarkdownHandle, style: &MarkdownStyle) -> El {
     let _ = cx.read::<MarkdownRevision>();
-    let (w, h) = cx.size().unwrap_or((0.0, 0.0));
     let theme = cx.theme().clone();
-    let el = build(&theme, handle, style, w, h);
+    if handle.0.borrow().edge.held() {
+        handle.edge_scroll(cx.now());
+        cx.request_frame();
+    }
+    // Without a size there is nothing to wrap to: the view builds again
+    // with one in the same frame.
+    let el = match cx.size() {
+        Some((w, h)) => build(&theme, handle, style, w, h),
+        None => stack().fill(style.surface),
+    };
     let (down, moved, up, wheel, keys) = (handle.clone(), handle.clone(), handle.clone(), handle.clone(), handle.clone());
     let line = style.line_height;
     el.fill_width()
@@ -538,11 +587,21 @@ struct Paints {
     selection_code: Paint,
     /// Behind inline code: a wash solved so primary ink keeps its contrast.
     chip: Paint,
+    /// Under a link: its ink, faded.
+    link: Paint,
 }
 
-/// Spans with the layout's placeholder chip replaced by the solved one.
-fn chips(spans: &[Span], chip: Paint) -> Vec<Span> {
-    spans.iter().map(|s| if s.background.is_some() { s.clone().background(chip) } else { s.clone() }).collect()
+/// Spans with the layout's underlines in the solved paint.
+fn painted(spans: &[Span], link: Paint) -> Vec<Span> {
+    spans.iter().map(|s| if s.underline.is_some() { s.clone().underline(link) } else { s.clone() }).collect()
+}
+
+/// The chips under a text's inline code: as high as its letters, `line_h`
+/// from one line to the next.
+fn chip_quads<'a>(chips: &'a [(f32, usize, f32)], x: f32, y: f32, size: f32, line_h: f32, p: &Paints) -> impl Iterator<Item = El> + 'a {
+    let (paint, h) = (p.chip, (size * secant::text::LINE_HEIGHT).round());
+    let top = ((line_h - h) / 2.0).round();
+    chips.iter().map(move |&(cx, line, w)| quad(x + cx - 2.0, y + line as f32 * line_h + top, w + 4.0, h, paint).radius(4.0))
 }
 
 fn quad(x: f32, y: f32, w: f32, h: f32, paint: impl Into<Fill>) -> El {
@@ -564,6 +623,7 @@ fn build(theme: &Theme, handle: &MarkdownHandle, style: &MarkdownStyle, w: f32, 
         selection: Wash::Selection.paint(theme, bg_l),
         selection_code: Wash::Selection.paint(theme, sunken_l),
         chip: Wash::InactiveSelection.paint(theme, bg_l),
+        link: Paint::Raw(theme.ink(Ink::Accent, bg_l).color, 0.45),
     };
     let sel = inner.sel.map(|(a, b)| if a <= b { (a, b) } else { (b, a) });
     let mut back: Vec<El> = Vec::new();
@@ -596,8 +656,8 @@ fn build(theme: &Theme, handle: &MarkdownHandle, style: &MarkdownStyle, w: f32, 
                 Item::Check { x, y: cy, size, checked } => {
                     let b = el().size(*size, *size).radius(4.0).offset(pad + x, y + cy);
                     front.push(if *checked {
-                        let mark = CHECK.with(|c| icon(c).size(size - 4.0, size - 4.0).ink(Ink::Primary).offset(2.0, 2.0));
-                        b.fill(Tok::Accent).child(mark)
+                        let mark = CHECK.with(|c| icon(c).size(size - 4.0, size - 4.0).ink(Ink::Primary));
+                        b.fill(Tok::Accent).align(secant::Align::Center).justify(Justify::Center).child(mark)
                     } else {
                         b.border(1.5, Paint::Ink(Ink::Faint))
                     });
@@ -639,37 +699,43 @@ fn text_item(
 ) {
     let x = pad + t.x;
     let y = y0 + t.y;
-    let text_h = t.size * secant::text::LINE_HEIGHT;
-    let dy = ((t.h - text_h) / 2.0).round();
-    let selectable = t.plain != usize::MAX;
-    if selectable {
+    back.extend(chip_quads(&t.chips, x, y, t.size, t.line_h, p));
+    if t.plain != usize::MAX {
         if let Some((s, e)) = sel {
-            let a = s.max(t.plain).min(t.plain + t.text.len());
-            let b = e.min(t.plain + t.text.len()).max(a);
-            let reaches_end = e > t.plain + t.text.len();
-            if b > a || (reaches_end && s <= t.plain + t.text.len()) {
-                let x0 = t.xs[a - t.plain];
-                let x1 = t.xs[b - t.plain] + if reaches_end { t.size * 0.35 } else { 0.0 };
-                back.push(quad(x + x0, y, x1 - x0, t.h, p.selection).radius(2.0));
+            let len = t.text.len();
+            let (a, b) = (s.saturating_sub(t.plain).min(len), e.saturating_sub(t.plain).min(len));
+            // It goes on past the end of the text.
+            let on = s <= t.plain + len && e > t.plain + len && !t.continues;
+            let last = t.shaped.lines.len().saturating_sub(1);
+            let tail = t.size * 0.35;
+            let mut tailed = false;
+            t.shaped.range_rects(a..b, |line, r| {
+                let more = if on && line == last { tail } else { 0.0 };
+                tailed |= more > 0.0;
+                back.push(quad(x + r[0], y + line as f32 * t.line_h, r[2] + more, t.line_h, p.selection).radius(2.0));
+            });
+            if on && !tailed {
+                let end = secant::text::caret_x(&t.shaped, len);
+                back.push(quad(x + end, y + last as f32 * t.line_h, tail, t.line_h, p.selection).radius(2.0));
             }
         }
-        placed.push(Placed { block, rect: [x, y, t.xs.last().copied().unwrap_or(0.0), t.h], plain: t.plain, xs: t.xs.clone() });
+        let carets = Carets::Text { shaped: t.shaped.clone(), line_h: t.line_h };
+        placed.push(Placed { block, rect: [x, y, t.shaped.width, t.height()], plain: t.plain, carets });
     }
-    if !t.text.trim().is_empty() {
-        let mut e = rich_text(t.text.as_str(), chips(&t.spans, p.chip)).font_size(t.size).ink(t.ink).offset(x, y + dy);
-        if t.weight != 400.0 {
-            e = e.weight(t.weight);
-        }
-        front.push(e);
+    if t.text.trim().is_empty() {
+        return;
     }
-    for &(a, b, deco) in &t.deco {
-        let (ly, paint) = match deco {
-            Deco::Underline => (y + dy + t.size * 1.12, Paint::Ink(Ink::Accent)),
-            Deco::Strike => (y + dy + t.size * 0.68, t.ink),
-        };
-        let line = quad(x + a, ly.round(), b - a, 1.0, paint);
-        front.push(if deco == Deco::Underline { line.opacity(0.45) } else { line });
+    let mut e = rich_text(t.text.as_str(), painted(&t.spans, p.link)).font_size(t.size).line_height(t.line_h / t.size).ink(t.ink).offset(x, y);
+    if t.weight != 400.0 {
+        e = e.weight(t.weight);
     }
+    if t.plain != usize::MAX {
+        e = e.wrap().width(t.w);
+    }
+    if let Some(level) = t.heading {
+        e = e.heading(level);
+    }
+    front.push(e);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -729,7 +795,6 @@ fn code_item(
     let wrap_cols = style.wrap_code.then(|| ((c.w - 2.0 * cpad) / cell).floor().max(1.0) as u32);
     let snapshot = cache.buffer.snapshot();
     let bg_l = p.sunken_l;
-    let plain_ink = SyntaxInk::Plain.paint(theme, bg_l);
     // Visible rows only.
     let first_row = (((-y - head) / lh).floor().max(0.0)) as usize;
     let last_row = ((((view_h - y - head) / lh).ceil()).max(0.0) as usize).min(c.rows);
@@ -806,21 +871,21 @@ fn code_item(
                 }
             }
             let pxs: Vec<f32> = (0..=piece.len()).map(|b| x_of(seg_start + b)).collect();
-            placed.push(Placed { block, rect: [x + tx, y + ry, pxs.last().copied().unwrap_or(0.0).max(1.0), lh], plain: plain_at, xs: pxs });
+            placed.push(Placed { block, rect: [x + tx, y + ry, pxs.last().copied().unwrap_or(0.0).max(1.0), lh], plain: plain_at, carets: Carets::Line(pxs) });
             if !piece.trim().is_empty() {
                 let mut sp = Vec::new();
                 if let Some((ink, _)) = diff_ink {
-                    sp.push(Span::new(0..piece.len()).ink(ink.paint(theme, bg_l)));
+                    sp.push(Span::new(0..piece.len()).ink(ink));
                 } else {
                     for s in spans.iter() {
                         let (a, b) = ((s.start as usize).max(seg_start), (s.end as usize).min(end));
                         if a < b && s.highlight != Highlight::Plain {
-                            sp.push(Span::new(a - seg_start..b - seg_start).ink(SyntaxInk::for_highlight(s.highlight).paint(theme, bg_l)));
+                            sp.push(Span::new(a - seg_start..b - seg_start).ink(ink_for(s.highlight)));
                         }
                     }
                 }
                 let dy = ((lh - style.code_size * secant::text::LINE_HEIGHT) / 2.0).round();
-                kids.push(rich_text(piece, sp).font(Font::Mono).font_size(style.code_size).ink(plain_ink).offset(tx, ry + dy));
+                kids.push(rich_text(piece, sp).font(Font::Mono).font_size(style.code_size).ink(SyntaxInk::Plain).offset(tx, ry + dy));
             }
             seg_start = end;
         }
@@ -909,18 +974,32 @@ fn table_item(
                     kids.push(quad(cx + 2.0, ry + 2.0, cw - 4.0, rh - 4.0, p.selection).radius(3.0));
                 }
             }
-            let xs = if cell.text.len() <= 256 { measure(&cell.text, &[], style.font_size, if r == 0 { 600.0 } else { 400.0 }) } else { vec![0.0; cell.text.len() + 1] };
-            placed.push(Placed { block, rect: [x + cx + CELL_PAD, y + ry, inner_w, rh], plain: cell.base, xs });
-            if cell.text.trim().is_empty() {
-                continue;
-            }
             let align = match t.aligns.get(c) {
                 Some(Align::Right) => TextAlign::End,
                 Some(Align::Center) => TextAlign::Center,
                 _ => TextAlign::Start,
             };
+            let weight = if r == 0 { 600.0 } else { 400.0 };
+            let look = spans(cell, 0..cell.text.len());
+            let line = Rc::new(shape_rich_line(&cell.text, &look, Font::System, style.font_size, weight));
+            let room = (inner_w - line.width).max(0.0);
+            let indent = match align {
+                TextAlign::Start | TextAlign::Left | TextAlign::Justify => 0.0,
+                TextAlign::Center => room / 2.0,
+                TextAlign::End | TextAlign::Right => room,
+            };
+            let at = cx + CELL_PAD + indent;
+            let carets = Carets::Text { shaped: line.clone(), line_h: rh };
+            placed.push(Placed { block, rect: [x + at, y + ry, line.width.min(inner_w), rh], plain: cell.base, carets });
+            if cell.text.trim().is_empty() {
+                continue;
+            }
+            let in_code = chips(cell, 0..cell.text.len(), &line);
+            // Only what the cell has room for.
+            let shown: Vec<_> = in_code.into_iter().filter(|c| c.0 < inner_w).map(|c| (c.0, 0, c.2.min(inner_w - c.0))).collect();
+            kids.extend(chip_quads(&shown, at, ry, style.font_size, rh, p));
             let dy = ((rh - style.font_size * secant::text::LINE_HEIGHT) / 2.0).round();
-            let mut e = rich_text(cell.text.as_str(), chips(&draw_spans(cell, 0..cell.text.len()), p.chip))
+            let mut e = rich_text(cell.text.as_str(), painted(&look, p.link))
                 .font_size(style.font_size)
                 .width(inner_w)
                 .truncate()

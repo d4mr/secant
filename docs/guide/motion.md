@@ -37,7 +37,9 @@ fn race(cx: &mut Cx) -> El {
 
 A spring starts from where the element is and how fast it's going, so an interruption bends the motion instead of restarting it. The view runs once for each press. The frames in between don't run it at all.
 
-[`Spring::new(duration, bounce)`](crate::motion::Spring::new) makes one of your own.
+[`Spring::new(duration, bounce)`](crate::motion::Spring::new) makes one of your own, and [`Spring::response(response, damping)`](crate::motion::Spring::response) takes the two numbers Apple's designers use. [`.animate_paint(..)`](crate::El::animate_paint) gives color and opacity a spring apart from the one that moves things.
+
+When a finger moves something, use a [live value](crate::guide::touch): it goes on at the finger's speed.
 
 ## Coming and going
 

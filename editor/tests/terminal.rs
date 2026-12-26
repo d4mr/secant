@@ -260,6 +260,22 @@ fn focus_reports_reach_programs_that_ask() {
     press(&mut ui, "Terminal");
     press(&mut ui, "other");
     assert_eq!(handle.take_input(), b"\x1b[I\x1b[O", "in, then out");
+    // Another window taking the keyboard is focus leaving, for the program
+    // that had it.
+    let window = |ui: &mut Ui, active| {
+        ui.set_window_active(active);
+        ui.frame(W, H, 0.016);
+        ui.frame(W, H, 0.016);
+    };
+    window(&mut ui, false);
+    window(&mut ui, true);
+    assert!(handle.take_input().is_empty(), "focus is elsewhere");
+    press(&mut ui, "Terminal");
+    assert_eq!(handle.take_input(), b"\x1b[I");
+    window(&mut ui, false);
+    assert_eq!(handle.take_input(), b"\x1b[O");
+    window(&mut ui, true);
+    assert_eq!(handle.take_input(), b"\x1b[I");
 }
 
 #[test]
@@ -503,6 +519,25 @@ fn the_screen_reads_as_text_with_the_cursor_as_caret() {
     assert_eq!(runs, ["$ ls\n", "中文 ok\n", "$   "]);
     let caret = term.text_selection().expect("a caret");
     assert_eq!((caret.focus.node, caret.focus.character_index), (term.children()[2], 4), "after the blanks");
+    // Every character has its place: a wide one is two cells.
+    let run = &nodes[&term.children()[1]];
+    let cell = nodes[&term.children()[0]].character_widths().expect("widths")[0];
+    let wide = run.character_widths().expect("widths");
+    assert_eq!(wide, [2.0, 2.0, 1.0, 1.0, 1.0, 0.0].map(|cells| cells * cell));
+    let (area, row) = (term.bounds().unwrap(), run.bounds().unwrap());
+    let drawn = ui.scene().texts().find(|t| t.shaped.shown.contains("ok")).expect("the row's text");
+    assert!((row.y0..row.y1).contains(&(drawn.origin[1] as f64 + 1.0)), "{row:?} holds {:?}", drawn.origin);
+    assert!(row.x0 > area.x0 && row.y0 > area.y0);
+    // A mark shares its letter's cell, and what is trimmed takes no part.
+    handle.write("\r\ne\u{301}中\u{3000}\r\n汉".as_bytes());
+    handle.notify(&mut ui);
+    frame(&mut ui);
+    let update = Bridge::new().update(&ui).expect("a tree");
+    let run = update.nodes.iter().find(|(_, n)| n.value() == Some("e\u{301}中\n")).expect("the row");
+    let widths: f32 = run.1.character_widths().unwrap().iter().sum();
+    assert_eq!(widths, 3.0 * cell);
+    let next = update.nodes.iter().find(|(_, n)| n.value() == Some("汉")).expect("the next row");
+    assert_eq!(next.1.character_widths(), Some(&[2.0 * cell][..]));
     // Scrolled into history, the cursor is off screen: no caret.
     handle.write("\r\n".repeat(40).as_bytes());
     handle.notify(&mut ui);
@@ -512,7 +547,7 @@ fn the_screen_reads_as_text_with_the_cursor_as_caret() {
     frame(&mut ui);
     let update = Bridge::new().update(&ui).expect("a tree");
     let (_, term) = update.nodes.iter().find(|(_, n)| n.role() == Kind::MultilineTextInput).expect("a text area");
-    assert_eq!(term.value(), Some("$ ls\n中文 ok\n$"), "the top of history");
+    assert_eq!(term.value(), Some("$ ls\n中文 ok\n$\ne\u{301}中\n汉"), "the top of history");
     assert_eq!(term.text_selection(), None);
 }
 

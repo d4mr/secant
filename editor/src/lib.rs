@@ -19,6 +19,7 @@ mod readme {}
 pub mod buffer;
 pub mod diff;
 pub mod display;
+mod edge;
 pub mod editor;
 pub mod keymap;
 pub mod markdown;

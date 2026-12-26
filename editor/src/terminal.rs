@@ -24,6 +24,7 @@ use std::process::Command;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
+use secant::a11y::TextCells;
 use secant::color::{self, Oklch};
 use secant::prelude::*;
 use secant::text::{Font, LINE_HEIGHT, Span, mono_advance, shape_line_in};
@@ -223,6 +224,7 @@ struct Inner {
     /// The state each view of this terminal reads, touched to rebuild it.
     revisions: Vec<State<()>>,
     focused: bool,
+    window_active: bool,
     /// Rows built since creation (for tests and benchmarks).
     rows_built: u64,
     /// Times a view of this terminal was built.
@@ -271,6 +273,7 @@ impl TerminalHandle {
             on_link: None,
             revisions: Vec::new(),
             focused: false,
+            window_active: true,
             rows_built: 0,
             builds: 0,
             bytes_in: 0,
@@ -515,6 +518,15 @@ impl TerminalHandle {
         let mut inner = self.0.borrow_mut();
         if inner.term.mode(Mode::FOCUS_EVENT) {
             inner.send(if focused { b"\x1b[I".to_vec() } else { b"\x1b[O".to_vec() });
+        }
+    }
+
+    /// The window got or lost the keyboard: a program with focus in it is
+    /// told as if focus had moved.
+    fn window_active(&self, active: bool, focused: bool) {
+        let was = std::mem::replace(&mut self.0.borrow_mut().window_active, active);
+        if was != active && focused {
+            self.program_focus(active);
         }
     }
 
@@ -1062,7 +1074,9 @@ fn view(cx: &mut Cx, handle: &TerminalHandle, style: &TerminalStyle, embedded: O
     }
     let size = cx.size();
     let focused = embedded.unwrap_or_else(|| cx.focused());
-    handle.0.borrow_mut().focused = focused;
+    let active = cx.window_active();
+    handle.window_active(active, focused);
+    handle.0.borrow_mut().focused = focused && active;
     let theme = cx.theme().clone();
     // Before the pump: output after it wakes this UI.
     handle.0.borrow().listen(cx.waker());
@@ -1174,14 +1188,15 @@ fn build(theme: &Theme, handle: &TerminalHandle, style: &TerminalStyle, size: Op
     let title = inner.term.title();
     let alt = inner.term.screen() == Screen::Alternate;
     let label = if title.is_empty() { "Terminal".to_string() } else { format!("Terminal: {title}") };
-    let (screen, caret) = screen_text(&inner.grid);
+    let (screen, caret, widths) = screen_text(&inner.grid, m.cell_w);
     let mut el = stack()
         .fill(background)
         .clip()
         .children(children)
         .role(Role::Terminal)
         .label(label)
-        .value(screen);
+        .value(screen)
+        .a11y_cells(TextCells { origin: [m.pad, m.pad], line: m.cell_h, widths });
     if let Some(caret) = caret {
         el = el.a11y_caret(caret);
     }
@@ -1193,12 +1208,16 @@ fn build(theme: &Theme, handle: &TerminalHandle, style: &TerminalStyle, size: Op
 }
 
 /// The viewport as assistive technology reads it: one line per row,
-/// trailing blanks trimmed (up to the cursor), and the cursor as a byte
-/// offset into it, `None` when it is hidden or scrolled away.
-fn screen_text(grid: &Grid) -> (String, Option<usize>) {
+/// trailing blanks trimmed (up to the cursor), the cursor as a byte offset
+/// into it (`None` when it is hidden or scrolled away), and how wide each
+/// character is.
+fn screen_text(grid: &Grid, cell: f32) -> (String, Option<usize>, Vec<f32>) {
     let cursor = grid.cursor.at;
     let mut out = String::new();
     let mut caret = None;
+    // Where the wide characters are, and the ones that share a cell with
+    // the one before.
+    let (mut wide, mut marks): (Vec<usize>, Vec<usize>) = Default::default();
     let mut lines: Vec<(usize, usize)> = Vec::with_capacity(grid.rows.len()); // start, end of each line's kept text
     for (y, row) in grid.rows.iter().enumerate() {
         if y > 0 {
@@ -1218,6 +1237,11 @@ fn screen_text(grid: &Grid) -> (String, Option<usize>) {
                 (Glyph::Empty, _) => out.push(' '),
                 (glyph, _) => glyph.push_to(&mut out),
             }
+            if cell.wide == Wide::Wide {
+                wide.push(before);
+            }
+            // A cell's further characters are marks on its first.
+            marks.extend(out[before..].char_indices().skip(1).map(|(at, _)| before + at));
             // Trailing whitespace is trimmed, as `Row::text` does.
             if !out[before..].trim().is_empty() {
                 kept = kept.max(out.len());
@@ -1229,12 +1253,26 @@ fn screen_text(grid: &Grid) -> (String, Option<usize>) {
             caret = Some(kept);
         }
         out.truncate(kept.max(start));
+        for places in [&mut wide, &mut marks] {
+            while places.pop_if(|at| *at >= out.len()).is_some() {}
+        }
         lines.push((start, out.len()));
     }
     // Empty rows after the last text (and the cursor) are not lines.
     let end = lines.iter().rev().find(|&&(s, e)| e > s).map_or(0, |&(_, e)| e).max(caret.unwrap_or(0));
     out.truncate(end);
-    (out, caret)
+    let (mut wide, mut marks) = (wide.into_iter().peekable(), marks.into_iter().peekable());
+    let widths = out.char_indices().map(|(at, c)| {
+        if c == '\n' || marks.next_if_eq(&at).is_some() {
+            0.0
+        } else if wide.next_if_eq(&at).is_some() {
+            2.0 * cell
+        } else {
+            cell
+        }
+    });
+    let widths = widths.collect();
+    (out, caret, widths)
 }
 
 fn mods_of(m: Modifiers) -> Mods {

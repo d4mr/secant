@@ -16,6 +16,18 @@ use crate::input::{Handled, Key, KeyPress, Modifiers};
 use crate::store::Act;
 use crate::ui::{Queued, Ui};
 
+/// Whether a key moves, selects, deletes or edits in a text field.
+fn edits_text(press: &KeyPress) -> bool {
+    let m = press.modifiers;
+    match press.key.folded() {
+        Key::Left | Key::Right | Key::Up | Key::Down | Key::Home | Key::End | Key::Backspace | Key::Delete | Key::Enter => true,
+        Key::Char(c) if m.cmd && !m.ctrl && !m.alt => matches!(c, 'a' | 'c' | 'x' | 'v' | 'z'),
+        Key::Char(c) if m.ctrl && !m.cmd && !m.alt => "aebfpndhky".contains(c),
+        Key::Char(_) => !m.cmd && !m.ctrl,
+        _ => false,
+    }
+}
+
 impl Ui {
     /// Whether `inner` is `outer` or inside it.
     fn within(&self, inner: usize, outer: usize) -> bool {
@@ -84,19 +96,8 @@ impl Ui {
         // Pointer handlers queued before this key must see the state first.
         self.run_handlers();
         let chain = self.key_chain();
-        for &index in &chain {
-            let Some(handler) = self.nodes[index].on_key.clone() else { continue };
-            let mut act = Act { store: &mut self.store };
-            if handler(&mut act, press).yes() {
-                return Handled::Yes;
-            }
-        }
-        if press.key == Key::Escape && press.modifiers == Modifiers::NONE {
-            // The topmost element that can be dismissed is.
-            if let Some(handler) = self.nodes.iter().rev().find_map(|node| node.pointer.dismiss.clone()) {
-                self.queue.push(Queued::Press(handler));
-                return Handled::Yes;
-            }
+        if self.heard_key(&chain, press) {
+            return Handled::Yes;
         }
         // A field's editing keys come before shortcuts declared around it,
         // but a shortcut declared on the field itself is the app taking that
@@ -106,13 +107,20 @@ impl Ui {
         if !claimed && let Some(handled) = self.field_key(press) {
             return handled;
         }
-        for &index in &chain {
-            let found = self.nodes[index].shortcuts.iter().find(|(chord, _, _)| chord.matches(&press));
-            if let Some((_, handler, through)) = found {
-                let (handler, through) = (handler.clone(), *through);
-                let mut act = Act { store: &mut self.store };
-                handler(&mut act);
-                return if through { Handled::No } else { Handled::Yes };
+        if let Some(handled) = self.run_shortcut(&chain, &press) {
+            return handled;
+        }
+        if let Some(handler) = self.focused_index().and_then(|i| self.nodes[i].a11y_adjust())
+            && press.modifiers == Modifiers::NONE
+        {
+            let adjust = match press.key {
+                Key::Right | Key::Up => Some(crate::el::Adjust::Increment),
+                Key::Left | Key::Down => Some(crate::el::Adjust::Decrement),
+                _ => None,
+            };
+            if let Some(adjust) = adjust {
+                self.queue.push(Queued::Adjust(handler, adjust, true));
+                return Handled::Yes;
             }
         }
         if let Some(handled) = self.page_key(press) {
@@ -133,6 +141,52 @@ impl Ui {
             }
         }
         Handled::No
+    }
+
+    /// Offer a key to the app before the platform's own text system has it,
+    /// with a field focused: `.on_key(..)` handlers, Escape for what can be
+    /// dismissed, and shortcuts, but none of the field's own editing. What
+    /// comes back [`Handled::No`] is the platform's: it moves the caret,
+    /// repeats and pastes without asking the person, and edits through
+    /// [`Input::Commit`](crate::Input::Commit) and the queries for UTF-16
+    /// ranges. As everywhere, a key that edits text comes before a shortcut
+    /// around the field, and after one on the field itself.
+    pub fn offer_key(&mut self, press: KeyPress) -> Handled {
+        self.run_handlers();
+        let chain = self.key_chain();
+        if self.heard_key(&chain, press) {
+            return Handled::Yes;
+        }
+        let field = self.focused_index().is_some_and(|index| self.nodes[index].field.is_some());
+        let reach = if field && edits_text(&press) { 1 } else { chain.len() };
+        self.run_shortcut(&chain[..reach.min(chain.len())], &press).unwrap_or(Handled::No)
+    }
+
+    /// `.on_key(..)` handlers, and Escape on the topmost element that can be
+    /// dismissed.
+    fn heard_key(&mut self, chain: &[usize], press: KeyPress) -> bool {
+        for &index in chain {
+            let Some(handler) = self.nodes[index].on_key.clone() else { continue };
+            let mut act = Act { store: &mut self.store };
+            if handler(&mut act, press).yes() {
+                return true;
+            }
+        }
+        if press.key != Key::Escape || press.modifiers != Modifiers::NONE {
+            return false;
+        }
+        let dismiss = self.nodes.iter().rev().find_map(|node| node.pointer.dismiss.clone());
+        let Some(handler) = dismiss else { return false };
+        self.queue.push(Queued::Press(handler));
+        true
+    }
+
+    /// The first shortcut along `chain` for this key.
+    fn run_shortcut(&mut self, chain: &[usize], press: &KeyPress) -> Option<Handled> {
+        let found = chain.iter().find_map(|&index| self.nodes[index].shortcuts.iter().find(|(chord, _, _)| chord.matches(press)));
+        let (handler, through) = found.map(|(_, handler, through)| (handler.clone(), *through))?;
+        handler(&mut Act { store: &mut self.store });
+        Some(if through { Handled::No } else { Handled::Yes })
     }
 
     /// Focus the first Tab stop, as Tab from nothing would (inside the
@@ -157,6 +211,15 @@ impl Ui {
     /// the root, and those nothing there wants are the host's.
     pub fn blur(&mut self) {
         self.set_focus(None, false, false);
+    }
+
+    /// Focus the element at a key path ([`Ui::focused_path`],
+    /// [`Fillable`](crate::Fillable)). False if nothing there takes focus.
+    pub fn focus_path(&mut self, path: &str) -> bool {
+        let Some(index) = self.index_of(path).filter(|&index| self.nodes[index].takes_focus()) else { return false };
+        self.set_focus(Some(index), true, false);
+        self.scroll_into_view(index);
+        true
     }
 
     /// Whether an element holds keyboard focus.
@@ -186,7 +249,7 @@ impl Ui {
             Some(trap) => trap..self.nodes[trap].end,
             None => 0..self.nodes.len(),
         };
-        let order: Vec<usize> = range.filter(|&index| self.nodes[index].focusable && !self.nodes[index].off_walk).collect();
+        let order: Vec<usize> = range.filter(|&index| self.nodes[index].focusable && !self.nodes[index].off_walk && !self.out_of_reach(index)).collect();
         if order.is_empty() {
             return false;
         }
@@ -204,6 +267,31 @@ impl Ui {
             (None, None, true) => order[order.len() - 1],
         };
         self.set_focus(Some(next), true, true);
+        self.scroll_into_view(next);
+        true
+    }
+
+    /// Focus the next field (or the one before), as a software keyboard's
+    /// Next key does: past anything that is not a field and those nobody can
+    /// type in, within the active trap. Its text is not selected. False, and
+    /// focus unchanged, after the last one.
+    pub fn focus_next_field(&mut self, back: bool) -> bool {
+        let range = match self.active_trap() {
+            Some(trap) => trap..self.nodes[trap].end,
+            None => 0..self.nodes.len(),
+        };
+        let at = self.focused_index();
+        let field = |index: &usize| {
+            let node = &self.nodes[*index];
+            node.focusable && node.field.as_ref().is_some_and(|field| !field.options.read_only) && !self.out_of_reach(*index)
+        };
+        let next = if back {
+            range.rev().filter(|&index| at.is_none_or(|at| index < at)).find(field)
+        } else {
+            range.into_iter().filter(|&index| at.is_none_or(|at| index > at)).find(field)
+        };
+        let Some(next) = next else { return false };
+        self.set_focus(Some(next), true, false);
         self.scroll_into_view(next);
         true
     }

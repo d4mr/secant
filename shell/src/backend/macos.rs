@@ -115,6 +115,8 @@ struct MacPane {
     held: Option<(f32, f32)>,
     /// `SECANT_BENCH=pacing`, while it runs.
     bench: Option<Bench>,
+    /// A script runs this window.
+    scripted: bool,
 }
 
 /// The pacing benchmark's progress ([`crate::bench`]).
@@ -807,6 +809,8 @@ fn draw(pane: &mut MacPane, dt: f32, target: Option<(f64, f64)>, drawable: Optio
     let index = pane.view.ivars().index.get();
     access_requests(index, &mut pane.pane.ui);
     pane.pane.ui.set_pixel_scale(pane.scale as f32);
+    // A script's windows need not be key to be looked at as if they were.
+    pane.pane.ui.set_window_active(pane.scripted || pane.window.isKeyWindow());
     pane.pane.ui.frame(w, h, dt);
     let mut present = None;
     // A scene the surface already shows is not presented again: it would
@@ -1757,6 +1761,16 @@ define_class!(
             }
         }
 
+        #[unsafe(method(windowDidBecomeKey:))]
+        fn window_did_become_key(&self, note: &NSNotification) {
+            key_changed(&note.object());
+        }
+
+        #[unsafe(method(windowDidResignKey:))]
+        fn window_did_resign_key(&self, note: &NSNotification) {
+            key_changed(&note.object());
+        }
+
         #[unsafe(method(windowDidResize:))]
         fn window_did_resize(&self, note: &NSNotification) {
             let resized = note.object();
@@ -1785,6 +1799,11 @@ define_class!(
 
 fn closing_is(object: &Option<Retained<AnyObject>>, window: &Retained<NSWindow>) -> bool {
     object.as_deref().is_some_and(|o| std::ptr::eq(o as *const AnyObject, Retained::as_ptr(window).cast()))
+}
+
+/// Draw a window that got or lost the keyboard: `draw` tells its `Ui`.
+fn key_changed(window: &Option<Retained<AnyObject>>) {
+    with_app(|app| app.panes.iter_mut().filter(|pane| !pane.closed && closing_is(window, &pane.window)).for_each(start));
 }
 
 impl Delegate {
@@ -2220,6 +2239,7 @@ impl Backend for MacBackend {
                 sample_pointer: false,
                 held: None,
                 bench: None,
+                scripted,
             });
         }
         for (index, pane) in panes.into_iter().enumerate() {
@@ -2249,6 +2269,7 @@ impl Backend for MacBackend {
                 sample_pointer: false,
                 held: None,
                 bench: None,
+                scripted,
             });
         }
         mac_panes.extend(stage_pane);
@@ -2263,6 +2284,8 @@ impl Backend for MacBackend {
                 apply_appearance(&mut pane.pane.ui, &pane.pane.window, pane.dark);
                 pane.pane.ui.set_clipboard(Pasteboard);
                 pane.pane.ui.set_wake_host(wake_host(index));
+                let waker = pane.pane.ui.waker();
+                pane.pane.ui.set_speller(super::spelling::Spelling::new(waker));
                 if !scripted || live {
                     apply_pacing(pane, crate::bench::choice(AnyClass::get(c"CAMetalDisplayLink").is_some()));
                 }

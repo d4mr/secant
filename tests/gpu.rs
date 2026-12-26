@@ -253,6 +253,29 @@ fn an_inset_fade_is_gone_before_the_inset() {
     assert_eq!(ink(end, 10.0 + box_width), 0, "none in the inset");
 }
 
+/// Hebrew begins at the right, so a line too long for its box keeps its right
+/// end and fades at the left.
+#[test]
+fn a_line_that_reads_from_right_to_left_keeps_its_beginning() {
+    let theme = ThemeSpec { seed: Seed::new(0.26, 0.7, 265.0), appearance: Appearance::Dark };
+    let mut ui = Ui::new(theme, |_| {
+        column().fill_width().fill_height().fill(Tok::Surface).padding_xy(30.0, 10.0).align(Align::Start)
+            .child(row().width(160.0).height(24.0).child(text("שלום עולם ".repeat(6)).font_size(16.0).weight(600.0).fade_end(40.0).grow()))
+    });
+    ui.frame(220.0, 60.0, 0.0);
+    let line = ui.scene().texts().next().unwrap();
+    assert_eq!(line.origin[0] + line.shaped.width, 190.0);
+    assert_eq!(line.fade, Some([70.0, 30.0]));
+    let image = secant::gpu::snapshot(ui.scene(), 220.0, 60.0, 2.0).expect("a GPU is available");
+    let surface = image.pixel(2, 2);
+    let ink = |x: std::ops::Range<u32>| -> u32 {
+        x.flat_map(|x| (20..68).map(move |y| (x, y))).map(|(x, y)| (0..3).map(|c| image.pixel(x, y)[c].abs_diff(surface[c]) as u32).sum::<u32>()).sum()
+    };
+    let (beyond, fading, before) = (ink(0..60), ink(60..140), ink(300..380));
+    assert_eq!(beyond, 0, "nothing past the box");
+    assert!(fading > 0 && fading < before * 7 / 10, "it fades at the left: {fading} of {before}");
+}
+
 /// A line too long for its box, set with `fade_end`, runs to the box's end
 /// and fades out over its last points: ink at full strength before the
 /// fade, none at the very end, and less ink across the fade than before it.

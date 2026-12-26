@@ -188,6 +188,13 @@ impl Tasks {
         self.running.retain(|task| live(task.slot));
     }
 
+    /// Drop every task, returning their slots: a patch replaced the code
+    /// their futures run.
+    #[cfg(all(unix, feature = "hot-reload"))]
+    pub(crate) fn stop_all(&mut self) -> Vec<u64> {
+        self.running.drain(..).map(|task| task.slot).collect()
+    }
+
     /// Whether a task is waiting to be polled.
     pub(crate) fn woken(&self) -> bool {
         self.running.iter().any(|task| task.wake.woken.load(Ordering::Acquire))

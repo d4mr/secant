@@ -41,21 +41,26 @@
 //!   repeats the name of the node around it is left out.
 //! * A layer (a menu, a tooltip) belongs to the element it was written in,
 //!   wherever it is drawn.
-//! * Text fields expose their text as AccessKit text runs, one per line,
-//!   with the selection; a secure field exposes only its bullets.
+//! * Text fields expose their text as AccessKit text runs, line by line as
+//!   it wraps, with where each character stands and where words start, and
+//!   the selection; a secure field exposes only its bullets.
+//! * What a handler says with [`Act::announce`](crate::Act::announce) is in
+//!   the next update as a live node of its own, and out of the one after.
+//! * [`Bridge::elements`] is the same tree as the flat list UIKit wants.
 //!
 //! Bounds are logical pixels of the surface; the root carries the scale
 //! factor ([`Bridge::set_scale`]) that turns them into the physical pixels
 //! AccessKit works in.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use accesskit::{
-    Action, ActionData, ActionRequest, Affine, Live, Node, NodeId, Rect, Role as Kind, ScrollUnit, TextPosition,
-    TextSelection, Toggled, Tree, TreeId, TreeUpdate,
+    Action, ActionData, ActionRequest, Affine, CustomAction, Live, Node, NodeId, Rect, Role as Kind, ScrollUnit,
+    TextDirection, TextPosition, TextSelection, Toggled, Tree, TreeId, TreeUpdate,
 };
 
-use crate::el::Role;
+use crate::el::{Adjust, AdjustHandler, PressHandler, Role};
 use crate::input::Handled;
 use crate::scroll::Axis;
 use crate::ui::{Queued, Ui};
@@ -64,19 +69,70 @@ use crate::ui::{Queued, Ui};
 /// types without depending on it separately.
 pub use accesskit;
 
+mod flat;
+mod reach;
+pub(crate) mod runs;
+
 #[cfg(all(target_os = "macos", feature = "macos-embed"))]
 pub mod macos;
 
+pub use flat::{Element, Group, GroupKind, News, Screen, Toward, Traits};
+pub use reach::Large;
+
+use runs::TextRun;
+
 /// What an element says to assistive technology besides its role and
-/// label: `.description(..)`, `.value(..)`, `.range(..)`, `.decorative()`.
-#[derive(Clone, Debug, Default, PartialEq)]
+/// label: `.description(..)`, `.value(..)`, `.range(..)`, `.heading(..)`,
+/// `.on_adjust(..)`, `.action(..)`, `.decorative()`.
+#[derive(Clone, Default)]
 pub(crate) struct Extra {
     pub(crate) description: Option<String>,
     pub(crate) value: Option<String>,
     pub(crate) range: Option<(f64, f64, f64)>,
     pub(crate) decorative: bool,
-    /// Where the caret is in `value`, a byte offset (`El::a11y_caret`).
-    pub(crate) caret: Option<usize>,
+    /// What is selected of `value`: anchor and focus, byte offsets
+    /// (`El::a11y_caret`, `El::a11y_selection`).
+    pub(crate) selection: Option<(usize, usize)>,
+    /// Where the characters of `value` stand (`El::a11y_cells`).
+    pub(crate) cells: Option<TextCells>,
+    /// How deep a heading is.
+    pub(crate) level: Option<u8>,
+    pub(crate) adjust: Option<AdjustHandler>,
+    pub(crate) actions: Vec<(String, PressHandler)>,
+    pub(crate) identifier: Option<String>,
+    /// Other names it is called by when spoken to.
+    pub(crate) spoken: Vec<String>,
+    pub(crate) lang: Option<Rc<str>>,
+    pub(crate) rotors: Vec<Rc<str>>,
+    pub(crate) screen: Option<String>,
+    pub(crate) magic_tap: Option<PressHandler>,
+    /// Shown large while a finger rests on it, for text that can't grow.
+    pub(crate) large: bool,
+}
+
+/// Where the characters of text an app draws itself stand (a
+/// [`Role::Terminal`]'s, a code editor's): lines of equal height, each a run
+/// of cells ([`El::a11y_cells`](crate::El::a11y_cells)).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TextCells {
+    /// The first cell's top-left, from the element's.
+    pub origin: [f32; 2],
+    /// A line's height.
+    pub line: f32,
+    /// How wide each character (`char`) of the text is: 0 for a mark on the
+    /// one before it and for a line break.
+    pub widths: Vec<f32>,
+}
+
+/// Something a handler asked to be read out ([`Act::announce`](crate::Act::announce)).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Announcement {
+    pub text: String,
+    /// Cuts off what is being said.
+    pub urgent: bool,
+    /// Counts up over the life of the `Ui`: a host that has read up to one
+    /// number knows a new one.
+    pub number: u64,
 }
 
 /// The root: the surface itself.
@@ -86,16 +142,19 @@ const TOOLKIT: &str = "Secant";
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Key {
     Element(String),
-    /// A field's line, by index.
-    Line(String, usize),
+    /// A field's text run, by index.
+    Run(String, usize),
+    /// An announcement, by number.
+    Said(u64),
 }
 
 /// What a node id stands for, for routing requests back.
 #[derive(Clone, Debug)]
 enum Target {
     Element(String),
-    /// A field's line: the field's path and how many characters precede it.
-    Line(String, usize),
+    /// A field's text run: the field's path, the run's first byte and each
+    /// character's bytes.
+    Run(String, usize, Vec<u8>),
 }
 
 /// Turns a [`Ui`]'s tree into AccessKit tree updates and carries
@@ -110,6 +169,10 @@ pub struct Bridge {
     focus: NodeId,
     scale: f64,
     started: bool,
+    /// The last announcement passed on.
+    said: u64,
+    /// What [`Bridge::elements`] works out besides its list.
+    flat: flat::Flat,
 }
 
 impl Default for Bridge {
@@ -128,6 +191,8 @@ impl Bridge {
             focus: ROOT,
             scale: 1.0,
             started: false,
+            said: 0,
+            flat: Default::default(),
         }
     }
 
@@ -182,27 +247,27 @@ impl Bridge {
             return Handled::No;
         }
         let done = match self.targets.get(&request.target_node) {
-            Some(Target::Element(path) | Target::Line(path, _)) => {
-                ui.a11y_act(path, request.action, request.data.as_ref(), &self.lines(path))
+            Some(Target::Element(path) | Target::Run(path, ..)) => {
+                let selection = match &request.data {
+                    Some(ActionData::SetTextSelection(s)) => self.byte(path, s.anchor).zip(self.byte(path, s.focus)),
+                    _ => None,
+                };
+                ui.a11y_act(path, request.action, request.data.as_ref(), selection)
             }
             None => false,
         };
         if done { Handled::Yes } else { Handled::No }
     }
 
-    /// A field's line ids, each with the characters before it, to read
-    /// text positions against. Empty for anything else.
-    fn lines(&self, path: &str) -> Vec<(NodeId, usize)> {
-        let mut lines: Vec<(NodeId, usize)> = self
-            .targets
-            .iter()
-            .filter_map(|(id, target)| match target {
-                Target::Line(p, before) if p == path => Some((*id, *before)),
-                _ => None,
-            })
-            .collect();
-        lines.sort_by_key(|&(_, before)| before);
-        lines
+    /// The byte of the shown text of the field at `path` a position in one
+    /// of its runs is at.
+    fn byte(&self, path: &str, position: TextPosition) -> Option<usize> {
+        match self.targets.get(&position.node)? {
+            Target::Run(of, start, lengths) if of == path => {
+                Some(start + lengths.iter().take(position.character_index).map(|&l| l as usize).sum::<usize>())
+            }
+            _ => None,
+        }
     }
 
     fn id(&mut self, key: Key) -> NodeId {
@@ -244,11 +309,12 @@ impl Bridge {
             in_scroll: bool,
         }
         let top = Around { node: ROOT, name: None, hidden: false, presentational: false, in_scroll: false };
-        let mut around: Vec<Around> = Vec::with_capacity(nodes.len());
+        let mut around: Vec<Around> = vec![top.clone(); nodes.len()];
         let mut focus = ROOT;
         let identity = identities(ui);
 
-        for (index, node) in nodes.iter().enumerate() {
+        for index in as_written(nodes) {
+            let node = &nodes[index];
             let logical = node.layer.map(|layer| layer.owner).or(node.parent);
             let mut outer = logical.and_then(|p| around.get(p)).cloned().unwrap_or_else(|| top.clone());
             if node.layer.is_some() {
@@ -257,13 +323,17 @@ impl Bridge {
                 outer.presentational = false;
             }
             let extra = node.a11y.as_deref();
-            let hidden = outer.hidden || node.a11y_leaving() || extra.is_some_and(|e| e.decorative);
+            let hidden = outer.hidden || ui.out_of_reach(index) || node.a11y_leaving() || extra.is_some_and(|e| e.decorative);
             let acts = node.on_press.is_some() || node.on_press_down.is_some() || node.focusable || node.field.is_some() || node.scroll.is_some();
             let role = node.a11y_role();
+            let acts = acts || extra.is_some_and(|e| e.adjust.is_some() || !e.actions.is_empty());
             let says = extra.is_some_and(|e| e.description.is_some() || e.value.is_some() || e.range.is_some());
             let text = node.a11y_text();
-            let mut include = !hidden && (acts || role.is_some() || node.label.is_some() || says || node.modal);
-            if include && !acts && outer.presentational {
+            // A hole a view of the host's shows through has a place in the
+            // reading order.
+            let hole = node.is_hole();
+            let mut include = !hidden && (acts || role.is_some() || node.label.is_some() || says || node.modal || hole || extra.is_some_and(|e| e.screen.is_some()));
+            if include && !acts && !hole && outer.presentational {
                 include = false;
             }
             if include && !acts && role.is_none() && !says && text.is_some() && text == outer.name.as_deref() {
@@ -275,18 +345,19 @@ impl Bridge {
                 include = false;
             }
             if !include {
-                around.push(Around { hidden, ..outer });
+                around[index] = Around { hidden, ..outer };
                 continue;
             }
 
             let id = self.id(Key::Element(identity[index].clone()));
             live_keys.push(Key::Element(identity[index].clone()));
             targets.insert(id, Target::Element(node.path.clone()));
-            let kind = kind(node, role);
+            let own_text = role == Some(Role::Terminal) || role == Some(Role::TextField) && extra.is_some_and(|e| e.cells.is_some());
+            let kind = if own_text { Kind::MultilineTextInput } else { kind(node, role) };
             let atomic = matches!(
                 role,
                 Some(Role::Button | Role::Link | Role::Tab | Role::MenuItem | Role::Checkbox | Role::Radio | Role::Switch)
-                    | Some(Role::ProgressBar | Role::Image | Role::Separator)
+                    | Some(Role::ProgressBar | Role::Image | Role::Separator | Role::Heading | Role::Slider)
             ) || (role.is_none() && node.on_press.is_some());
             let name = match (&node.label, text) {
                 // A text's label is its words: carried as its value, unless
@@ -302,10 +373,20 @@ impl Bridge {
             if let Some(name) = &name {
                 out_node.set_label(name.clone());
             }
-            if let Some(text) = text {
+            // A heading or a slider made of a text is named by it: its words
+            // are not also its value.
+            if let Some(text) = text
+                && !matches!(role, Some(Role::Heading | Role::Slider))
+            {
                 out_node.set_value(text.to_string());
             }
             if let Some(extra) = extra {
+                if let Some(identifier) = &extra.identifier {
+                    out_node.set_author_id(identifier.clone());
+                }
+                if let Some(lang) = &extra.lang {
+                    out_node.set_language(lang.to_string());
+                }
                 if let Some(description) = &extra.description {
                     out_node.set_description(description.clone());
                 }
@@ -317,6 +398,25 @@ impl Bridge {
                     out_node.set_min_numeric_value(min);
                     out_node.set_max_numeric_value(max);
                 }
+                if let Some(level) = extra.level {
+                    out_node.set_level(level as usize);
+                }
+                if node.a11y_adjust().is_some() {
+                    out_node.add_action(Action::Increment);
+                    out_node.add_action(Action::Decrement);
+                    if extra.range.is_some() {
+                        out_node.add_action(Action::SetValue);
+                    }
+                }
+                if !extra.actions.is_empty() && !node.a11y_disabled() {
+                    out_node.add_action(Action::CustomAction);
+                    for (id, (name, _)) in extra.actions.iter().enumerate() {
+                        out_node.push_custom_action(CustomAction { id: id as i32, description: name.as_str().into() });
+                    }
+                }
+            }
+            if node.a11y_has_menu() {
+                out_node.add_action(Action::ShowContextMenu);
             }
             if let Some(painted) = painted {
                 let [x, y, w, h] = painted[index].a11y_bounds();
@@ -383,11 +483,13 @@ impl Bridge {
                 focus = id;
             }
 
-            // A field's text, or a terminal's screen: one run per line, and
-            // the selection (a terminal's is its caret).
-            let mut lines: Vec<(NodeId, Node)> = Vec::new();
-            // The text, and the selection: anchor and focus bytes.
-            let text_area: Option<(&str, Option<(usize, usize)>)> = if let Some(field) = &node.field {
+            // A field's text, or the text an app draws itself, in runs, and
+            // the selection.
+            let mut children: Vec<(NodeId, Node)> = Vec::new();
+            // The text, its runs, where they stand from the element's
+            // top-left, and the selection: anchor and focus bytes.
+            type Shown<'a> = (&'a str, Rc<[TextRun]>, [f32; 2], Option<(usize, usize)>);
+            let text_area: Option<Shown> = if let Some(field) = &node.field {
                 if !field.placeholder.is_empty() {
                     out_node.set_placeholder(field.placeholder.clone());
                 }
@@ -398,50 +500,64 @@ impl Bridge {
                     out_node.add_action(Action::ReplaceSelectedText);
                 }
                 out_node.add_action(Action::SetTextSelection);
-                let (shown, anchor, focus) = ui.editors.get(&node.path).map_or(("", 0, 0), |editor| editor.a11y_shown());
-                Some((shown, Some((anchor, focus))))
-            } else if role == Some(Role::Terminal) {
-                out_node.set_read_only();
+                Some(match ui.editors.get(&node.path) {
+                    Some(editor) => {
+                        let (shown, anchor, focus) = editor.a11y_shown();
+                        let at = [node.padding[0] - editor.scroll[0], node.padding[1] - editor.scroll[1]];
+                        (shown, editor.a11y_runs(), at, Some((anchor, focus)))
+                    }
+                    None => ("", runs::plain_runs("").into(), [0.0; 2], Some((0, 0))),
+                })
+            } else if own_text {
+                if role == Some(Role::Terminal) {
+                    out_node.set_read_only();
+                }
                 let shown = extra.and_then(|e| e.value.as_deref()).unwrap_or("");
-                // No caret while the cursor is hidden or scrolled away.
-                let caret = extra.and_then(|e| e.caret).map(|c| c.min(shown.len()));
-                Some((shown, caret.map(|c| (c, c))))
+                let selection = extra.and_then(|e| e.selection).map(|(a, b)| (a.min(shown.len()), b.min(shown.len())));
+                let cells = extra.and_then(|e| e.cells.as_ref());
+                let runs = cells.map_or_else(|| runs::plain_runs(shown), |cells| runs::cell_runs(shown, cells));
+                Some((shown, runs.into(), cells.map_or([0.0; 2], |cells| cells.origin), selection))
             } else {
                 None
             };
-            if let Some((shown, selection)) = text_area {
+            if let Some((shown, runs, at, selection)) = text_area {
                 out_node.set_value(shown.to_string());
-                let content = painted.map(|p| {
-                    let [x, y, w, h] = p[index].a11y_bounds();
-                    let pad = node.padding;
-                    Rect::new((x + pad[0]) as f64, (y + pad[1]) as f64, (x + w - pad[2]) as f64, (y + h - pad[3]) as f64)
-                });
-                let mut before = 0;
-                let mut ends: Vec<(NodeId, usize, usize, usize)> = Vec::new(); // id, start byte, end byte, chars before
-                let mut start = 0;
-                for (i, line) in split_lines(shown).into_iter().enumerate() {
-                    let line_id = self.id(Key::Line(identity[index].clone(), i));
-                    live_keys.push(Key::Line(identity[index].clone(), i));
-                    targets.insert(line_id, Target::Line(node.path.clone(), before));
-                    let mut run = Node::new(Kind::TextRun);
-                    run.set_value(line.to_string());
-                    run.set_character_lengths(line.chars().map(|c| c.len_utf8() as u8).collect::<Vec<u8>>());
-                    if let Some(content) = content {
-                        run.set_bounds(content);
+                let ids: Vec<NodeId> = (0..runs.len()).map(|i| self.id(Key::Run(identity[index].clone(), i))).collect();
+                for (i, run) in runs.iter().enumerate() {
+                    live_keys.push(Key::Run(identity[index].clone(), i));
+                    targets.insert(ids[i], Target::Run(node.path.clone(), run.start, run.lengths.clone()));
+                    let mut child = Node::new(Kind::TextRun);
+                    child.set_value(shown.get(run.start..run.end()).unwrap_or(""));
+                    child.set_character_lengths(run.lengths.clone());
+                    child.set_word_starts(run.words.clone());
+                    child.set_text_direction(if run.rtl { TextDirection::RightToLeft } else { TextDirection::LeftToRight });
+                    if run.continues {
+                        child.set_next_on_line(ids[i + 1]);
                     }
-                    ends.push((line_id, start, start + line.len(), before));
-                    before += line.chars().count();
-                    start += line.len();
-                    out_node.push_child(line_id);
-                    lines.push((line_id, run));
+                    if i > 0 && runs[i - 1].continues {
+                        child.set_previous_on_line(ids[i - 1]);
+                    }
+                    if let Some(painted) = painted.map(|p| &p[index]) {
+                        let from = painted.rect;
+                        let placed = run.positions.len() == run.lengths.len();
+                        let [x, y, w, h] = if placed { run.rect } else { [0.0, 0.0, from[2], from[3]] };
+                        let [x, y, w, h] = painted.to_surface([from[0] + at[0] + x, from[1] + at[1] + y, w, h]);
+                        child.set_bounds(Rect::new(x as f64, y as f64, (x + w) as f64, (y + h) as f64));
+                        // A point across, on the surface.
+                        let across = painted.to_surface([0.0, 0.0, 1.0, 0.0])[2];
+                        let along = |v: &[f32]| v.iter().map(|v| v * across).collect::<Vec<f32>>();
+                        if placed {
+                            child.set_character_positions(along(&run.positions));
+                            child.set_character_widths(along(&run.widths));
+                        }
+                    }
+                    out_node.push_child(ids[i]);
+                    children.push((ids[i], child));
                 }
                 let position = |byte: usize| {
-                    let byte = byte.min(shown.len());
-                    // The line holding `byte`; the end of text is the last line's end.
-                    let &(line, from, _, _) =
-                        ends.iter().find(|&&(_, from, to, _)| byte >= from && byte < to).unwrap_or_else(|| ends.last().expect("one line at least"));
-                    let character_index = shown[from..floor(shown, byte.max(from))].chars().count();
-                    TextPosition { node: line, character_index }
+                    // The end of the text is the last run's end.
+                    let i = runs.iter().position(|run| byte < run.end()).unwrap_or(runs.len() - 1);
+                    TextPosition { node: ids[i], character_index: runs[i].character(byte) }
                 };
                 if let Some((anchor, focus_at)) = selection {
                     out_node.set_text_selection(TextSelection { anchor: position(anchor), focus: position(focus_at) });
@@ -452,17 +568,29 @@ impl Bridge {
             out[parent_slot].1.push_child(id);
             slot.insert(id, out.len());
             out.push((id, out_node));
-            out.extend(lines);
-            around.push(Around {
+            out.extend(children);
+            around[index] = Around {
                 node: id,
                 name: name.or_else(|| text.map(str::to_string)),
-                // A terminal's text is its value: what it draws inside is
-                // not read again.
-                hidden: role == Some(Role::Terminal),
+                // Its text is its value: what it draws inside is not read
+                // again.
+                hidden: own_text,
                 presentational: outer.presentational || (atomic && named),
                 in_scroll: outer.in_scroll || node.scroll.is_some(),
-            });
+            };
         }
+        let heard = self.said;
+        for said in ui.announcements().iter().filter(|said| said.number > heard) {
+            let id = self.id(Key::Said(said.number));
+            live_keys.push(Key::Said(said.number));
+            let mut node = Node::new(Kind::Label);
+            node.set_value(said.text.clone());
+            node.set_live(if said.urgent { Live::Assertive } else { Live::Polite });
+            out[0].1.push_child(id);
+            out.push((id, node));
+        }
+        // The next tree is without them.
+        self.said = ui.announcements().last().map_or(self.said, |said| said.number);
         // Forget elements that are gone: a path that comes back is new.
         let live: std::collections::HashSet<Key> = live_keys.into_iter().collect();
         self.ids.retain(|key, _| live.contains(key));
@@ -475,22 +603,23 @@ fn tree() -> Tree {
     Tree { root: ROOT, toolkit_name: Some(TOOLKIT.into()), toolkit_version: Some(env!("CARGO_PKG_VERSION").into()) }
 }
 
-/// A field's lines: each keeps its line break; text ending in a break (or
-/// no text) ends with an empty line for the caret to sit on.
-fn split_lines(text: &str) -> Vec<&str> {
-    let mut lines: Vec<&str> = text.split_inclusive('\n').collect();
-    if text.is_empty() || text.ends_with('\n') {
-        lines.push(&text[text.len()..]);
+/// The nodes in the order they were written, each before what is in it. A
+/// `z` only says what is drawn over what.
+fn as_written(nodes: &[crate::ui::Node]) -> Vec<usize> {
+    let siblings = |from: usize, end: usize| {
+        let next = move |&at: &usize| Some(nodes[at].end).filter(|&at| at < end);
+        std::iter::successors(Some(from).filter(|&at| at < end), next).collect::<Vec<_>>()
+    };
+    let mut order = Vec::with_capacity(nodes.len());
+    let mut waiting = siblings(0, nodes.len());
+    waiting.reverse();
+    while let Some(index) = waiting.pop() {
+        order.push(index);
+        let mut inside = siblings(index + 1, nodes[index].end);
+        inside.sort_by_key(|&at| nodes[at].written);
+        waiting.extend(inside.into_iter().rev());
     }
-    lines
-}
-
-fn floor(text: &str, index: usize) -> usize {
-    let mut index = index.min(text.len());
-    while !text.is_char_boundary(index) {
-        index -= 1;
-    }
-    index
+    order
 }
 
 /// The words inside an element, joined: the name of a control that has no
@@ -498,7 +627,7 @@ fn floor(text: &str, index: usize) -> usize {
 fn words_inside(ui: &Ui, index: usize) -> Option<String> {
     let node = &ui.nodes[index];
     let words: Vec<&str> = (index + 1..node.end)
-        .filter(|&i| !ui.nodes[i].a11y.as_deref().is_some_and(|e| e.decorative))
+        .filter(|&i| !ui.out_of_reach(i) && !ui.nodes[i].a11y.as_deref().is_some_and(|e| e.decorative))
         .filter_map(|i| ui.nodes[i].a11y_text())
         .map(str::trim)
         .filter(|w| !w.is_empty())
@@ -544,6 +673,9 @@ fn kind(node: &crate::ui::Node, role: Option<Role>) -> Kind {
         Some(Role::Navigation) => Kind::Navigation,
         Some(Role::Toolbar) => Kind::Toolbar,
         Some(Role::Search) => Kind::Search,
+        Some(Role::Heading) => Kind::Heading,
+        Some(Role::Slider) => Kind::Slider,
+        None if node.a11y.as_deref().is_some_and(|e| e.adjust.is_some()) => Kind::Slider,
         None if node.a11y_text().is_some() => Kind::Label,
         None if node.on_press.is_some() => Kind::Button,
         None if node.scroll.is_some() => Kind::ScrollView,
@@ -583,10 +715,10 @@ fn identities(ui: &Ui) -> Vec<String> {
 }
 
 impl Ui {
-    /// One AccessKit request on the element at `path` (or one of its
-    /// lines). `lines` are a field's line ids and the characters before
-    /// each. True if it did something.
-    pub(crate) fn a11y_act(&mut self, path: &str, action: Action, data: Option<&ActionData>, lines: &[(NodeId, usize)]) -> bool {
+    /// One AccessKit request on the element at `path` (or one of its text
+    /// runs). `selection` is the anchor and focus a selection asked for, as
+    /// bytes of the text as shown. True if it did something.
+    pub(crate) fn a11y_act(&mut self, path: &str, action: Action, data: Option<&ActionData>, selection: Option<(usize, usize)>) -> bool {
         let Some(index) = self.index_of(path) else { return false };
         let node = &self.nodes[index];
         match action {
@@ -624,6 +756,30 @@ impl Ui {
                 self.scroll_into_view(index);
                 true
             }
+            Action::Increment | Action::Decrement => {
+                let Some(handler) = node.a11y_adjust() else { return false };
+                let adjust = if action == Action::Increment { Adjust::Increment } else { Adjust::Decrement };
+                self.queue.push(Queued::Adjust(handler, adjust, false));
+                true
+            }
+            Action::CustomAction => {
+                let Some(ActionData::CustomAction(id)) = data else { return false };
+                let found = node.a11y.as_deref().and_then(|e| e.actions.get(usize::try_from(*id).ok()?));
+                let Some((_, handler)) = found.filter(|_| !node.a11y_disabled()) else { return false };
+                self.queue.push(Queued::Press(handler.clone()));
+                true
+            }
+            Action::ShowContextMenu => self.a11y_menu(index),
+            Action::SetValue if node.field.is_none() => {
+                let range = node.a11y.as_deref().and_then(|e| e.range);
+                let (Some(handler), Some((_, min, max))) = (node.a11y_adjust(), range) else { return false };
+                let Some(ActionData::NumericValue(value)) = data else { return false };
+                if !value.is_finite() {
+                    return false;
+                }
+                self.queue.push(Queued::Adjust(handler, Adjust::To(value.clamp(min, max)), false));
+                true
+            }
             Action::SetValue => {
                 let Some(field) = &node.field else { return false };
                 let Some(ActionData::Value(value)) = data else { return false };
@@ -650,15 +806,9 @@ impl Ui {
                 if node.field.is_none() {
                     return false;
                 }
-                let Some(ActionData::SetTextSelection(selection)) = data else { return false };
+                let Some((anchor, focus)) = selection else { return false };
                 let Some(editor) = self.editors.get(path) else { return false };
-                let value = editor.value_text();
-                let byte = |position: TextPosition| -> Option<usize> {
-                    let before = lines.iter().find(|(id, _)| *id == position.node)?.1;
-                    let n = before + position.character_index;
-                    Some(value.char_indices().nth(n).map_or(value.len(), |(b, _)| b))
-                };
-                let (Some(anchor), Some(focus)) = (byte(selection.anchor), byte(selection.focus)) else { return false };
+                let (anchor, focus) = (editor.a11y_value_byte(anchor), editor.a11y_value_byte(focus));
                 if self.focused.as_deref() != Some(path) {
                     self.set_focus(Some(index), true, false);
                 }

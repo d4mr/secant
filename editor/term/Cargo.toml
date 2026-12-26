@@ -4,7 +4,11 @@ version = "0.0.1"
 edition = "2024"
 description = "A thin safe binding to libghostty-vt (terminal state, rendering snapshot, key/mouse/paste encoding) and a pty, for Secant's terminal view."
 license = "MIT"
-publish = false
+rust-version = "1.95"
+repository = "https://github.com/d4mr/secant"
+homepage = "https://tangent.place/secant/"
+keywords = ["terminal", "ghostty", "pty", "secant"]
+categories = ["external-ffi-bindings", "command-line-interface"]
 links = "ghostty-vt"
 
 [dependencies]

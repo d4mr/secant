@@ -4,8 +4,10 @@
 //! plain data (glyph ids and positions per font), so the core can measure
 //! and lay out text without a GPU; rasterizing glyphs is the renderer's job.
 
-#[cfg(target_os = "macos")]
-mod macos;
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+mod apple;
+#[cfg(target_os = "ios")]
+pub(crate) mod ios;
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -16,7 +18,7 @@ use std::borrow::Cow;
 use parley::setting::Tag;
 use parley::{
     Alignment, AlignmentOptions, FontContext, FontFamily, FontFamilyName, FontStyle, FontVariation, FontVariations, FontWeight, GenericFamily,
-    Layout, LayoutContext, LineHeight, PositionedLayoutItem, StyleProperty, TextWrapMode,
+    Language, Layout, LayoutContext, LineHeight, PositionedLayoutItem, StyleProperty, TextWrapMode,
 };
 
 pub use parley::FontData;
@@ -26,10 +28,10 @@ use crate::theme::Paint;
 /// Which face a piece of text is set in.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Font {
-    /// The system UI font (SF on macOS).
+    /// The system UI font (SF on macOS and iOS).
     #[default]
     System,
-    /// The system monospaced font: SF Mono on macOS, else Menlo, DejaVu
+    /// The system monospaced font: SF Mono on macOS and iOS, else Menlo, DejaVu
     /// Sans Mono, Consolas, or the platform's monospace. Printable ASCII on
     /// one line is set on an exact grid: every character advances by
     /// [`mono_advance`].
@@ -67,6 +69,24 @@ pub enum TextAlign {
     Center,
     /// Right in left-to-right text, left in right-to-left text.
     End,
+    /// Wrapped lines fill the width, their spaces widened; a paragraph's
+    /// last line is set as `Start`.
+    Justify,
+    /// The left edge, whichever way the text reads.
+    Left,
+    Right,
+}
+
+/// Where a line that is too long for its box is cut.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Cut {
+    #[default]
+    End,
+    /// Both ends stay: a file's name with its ending, an address with its
+    /// site and its page.
+    Middle,
+    /// The end stays.
+    Start,
 }
 
 /// The default distance between baselines, as a multiple of the size.
@@ -92,6 +112,10 @@ pub(crate) struct TextStyle {
     /// its end instead of ending in an ellipsis (how far and where are the
     /// element's look: `El::fade_end_inset`). 0 for none.
     pub fade: f32,
+    /// With `truncate`: which part goes.
+    pub cut: Cut,
+    /// The language the text is in, when that is known.
+    pub lang: Option<Language>,
 }
 
 impl Default for TextStyle {
@@ -108,6 +132,8 @@ impl Default for TextStyle {
             letter_spacing: 0.0,
             max_lines: 0,
             fade: 0.0,
+            cut: Cut::End,
+            lang: None,
         }
     }
 }
@@ -280,6 +306,8 @@ pub struct ShapedText {
     /// How wide the widest line is.
     pub width: f32,
     pub height: f32,
+    /// It reads from right to left: a line begins at its right end.
+    pub rtl: bool,
     /// The left and right end of its glyph runs, over all lines, from the
     /// text's own left edge. Centered and end-aligned lines, and wrapped
     /// right-to-left ones, do not start at 0.
@@ -307,6 +335,23 @@ pub struct LineDecorations {
 }
 
 impl ShapedText {
+    /// The boxes a byte range covers, one per line it is on, with the
+    /// line's index: `[x, y, width, height]`, a line high, relative to the
+    /// text's top-left. What a selection is drawn from.
+    pub fn range_rects(&self, range: Range<usize>, out: impl FnMut(usize, [f32; 4])) {
+        range_rects_on_lines(self, range.start.min(u32::MAX as usize) as u32..range.end.min(u32::MAX as usize) as u32, out);
+    }
+
+    /// Where `text`, which this shows, can be cut: before each cluster, from
+    /// 0, and at its end.
+    fn boundaries(&self, text: &str) -> Vec<usize> {
+        let mut at: Vec<usize> = self.edges.iter().map(|edge| edge.byte as usize).filter(|&at| text.is_char_boundary(at)).collect();
+        at.extend([0, text.len()]);
+        at.sort_unstable();
+        at.dedup();
+        at
+    }
+
     /// The decoration lines a byte range covers, one per line it is on:
     /// `[x, y, width, thickness]` relative to the text's top-left.
     pub fn decoration_rects(&self, range: Range<usize>, strike: bool, mut out: impl FnMut([f32; 4])) {
@@ -367,16 +412,30 @@ fn range_rects_on_lines(shaped: &ShapedText, range: Range<u32>, mut out: impl Fn
     if range.start >= range.end {
         return;
     }
-    for (line, &[top, height]) in shaped.lines.iter().enumerate() {
-        let line = line as u32;
+    // Edges are in line order, and a line's bytes all come before the next
+    // one's: only the lines the range is on are walked.
+    let on_line = |line: usize| {
+        let from = shaped.edges.partition_point(|e| (e.line as usize) < line);
+        let rest = &shaped.edges[from..];
+        &rest[..rest.partition_point(|e| e.line as usize == line)]
+    };
+    let ends = |line: usize| on_line(line).iter().map(|e| e.byte).max().unwrap_or(0);
+    let (mut first, mut after) = (0, shaped.lines.len());
+    while first < after {
+        let middle = (first + after) / 2;
+        if ends(middle) <= range.start { first = middle + 1 } else { after = middle }
+    }
+    for (line, &[top, height]) in shaped.lines.iter().enumerate().skip(first) {
         let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
-        let on_line = shaped.edges.iter().filter(|e| e.line == line);
         // The span covers the clusters from its start to its end: the
         // edges at or inside the range bound them.
-        let mut edges: Vec<&Edge> = on_line.collect();
+        let mut edges: Vec<Edge> = on_line(line).to_vec();
+        if edges.iter().all(|e| e.byte >= range.end) {
+            break;
+        }
         edges.sort_by(|a, b| a.x.total_cmp(&b.x));
         for pair in edges.windows(2) {
-            let (a, b) = (pair[0], pair[1]);
+            let (a, b) = (&pair[0], &pair[1]);
             let cluster_start = a.byte.min(b.byte);
             if cluster_start >= range.start && cluster_start < range.end {
                 lo = lo.min(a.x);
@@ -384,7 +443,7 @@ fn range_rects_on_lines(shaped: &ShapedText, range: Range<u32>, mut out: impl Fn
             }
         }
         if hi > lo {
-            out(line as usize, [lo, top, hi - lo, height]);
+            out(line, [lo, top, hi - lo, height]);
         }
     }
 }
@@ -403,6 +462,7 @@ struct ShapeKey {
     letter_spacing: u32,
     max_lines: u32,
     align: TextAlign,
+    lang: Option<Language>,
     /// The width lines are aligned across, or `u32::MAX` for none.
     align_width: u32,
 }
@@ -454,6 +514,7 @@ const MONO_FAMILY: &str = "Secant Mono";
 /// both as one upright family at the same weight, so a weight above 500
 /// matched the italic face. They are registered again under `MONO_FAMILY`
 /// with the italic one marked italic. Read once per process.
+#[cfg(not(target_os = "ios"))]
 fn register_mono(fonts: &mut FontContext) {
     use parley::fontique::{Blob, FontInfoOverride};
     use std::sync::{Arc, OnceLock};
@@ -479,7 +540,11 @@ fn register_mono(fonts: &mut FontContext) {
 
 impl Default for TextSystem {
     fn default() -> Self {
+        #[cfg(target_os = "ios")]
+        let mut fonts = ios::context();
+        #[cfg(not(target_os = "ios"))]
         let mut fonts = FontContext::new();
+        #[cfg(not(target_os = "ios"))]
         register_mono(&mut fonts);
         DEFAULT_SYMBOLS.get_or_init(|| default_symbols(&mut fonts));
         TextSystem {
@@ -517,6 +582,13 @@ impl TextSystem {
         if spare > MOST_SPARE {
             self.cache.retain(|_, (_, seen)| seen.get() == generation);
         }
+    }
+
+    /// Forget every text the last build did not show.
+    pub(crate) fn drop_spares(&mut self) {
+        let generation = self.generation;
+        self.cache.retain(|_, (_, seen)| seen.get() == generation);
+        self.cache.shrink_to_fit();
     }
 
     /// Run `shape`, noting in `pins` every cached text it asks for: what
@@ -581,6 +653,7 @@ impl TextSystem {
             letter_spacing: style.letter_spacing.to_bits(),
             max_lines: style.max_lines,
             align: if align_width.is_some() { style.align } else { TextAlign::Start },
+            lang: style.lang,
             align_width: align_width.map(|w| w as u32).unwrap_or(u32::MAX),
         };
         let epoch = SYMBOLS_EPOCH.load(std::sync::atomic::Ordering::Relaxed);
@@ -639,7 +712,9 @@ impl TextSystem {
         let last = limit as u32 - 1;
         let end = full.edges.iter().filter(|e| e.line == last).map(|e| e.byte as usize).max().unwrap_or(0);
         let end = floor_char(text, end);
-        let cuts: Vec<usize> = text[..end].char_indices().map(|(i, _)| i).chain([end]).collect();
+        let mut cuts = full.boundaries(text);
+        cuts.retain(|&at| at < end);
+        cuts.push(end);
         let fits = |system: &mut TextSystem, at: usize| {
             let candidate = format!("{}…", text[..cuts[at]].trim_end());
             system.shape_in(&candidate, open, spans, max_width, align_width).lines.len() <= limit
@@ -671,9 +746,14 @@ impl TextSystem {
         if full.width <= width + 0.5 {
             return full;
         }
-        // Cut on character boundaries; find the longest prefix that fits
-        // with the ellipsis attached.
-        let cuts: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+        // Cut between characters as the person counts them, never inside an
+        // emoji or a letter with its marks; find the longest prefix that
+        // fits with the ellipsis attached.
+        let mut cuts = full.boundaries(text);
+        if style.cut != Cut::End && spans.is_none() {
+            return self.shape_cut(text, &cuts, style, width);
+        }
+        cuts.pop();
         let (mut fits, mut too_long) = (0, cuts.len());
         while fits + 1 < too_long {
             let mid = (fits + too_long) / 2;
@@ -686,6 +766,27 @@ impl TextSystem {
         }
         let shown = format!("{}…", text[..cuts[fits]].trim_end());
         self.shape_in(&shown, style, spans, None, Some(width))
+    }
+
+    /// [`shape_truncated`](Self::shape_truncated) with the ellipsis at the
+    /// start or in the middle: the most characters that fit around it.
+    fn shape_cut(&mut self, text: &str, cuts: &[usize], style: TextStyle, width: f32) -> Rc<ShapedText> {
+        let count = cuts.len() - 1;
+        let shown = |kept: usize| {
+            let front = if style.cut == Cut::Start { 0 } else { kept.div_ceil(2) };
+            let back = cuts[count - (kept - front)];
+            format!("{}…{}", text[..cuts[front]].trim_end(), text[back..].trim_start())
+        };
+        let (mut fits, mut too_long) = (0, count);
+        while fits + 1 < too_long {
+            let mid = (fits + too_long) / 2;
+            if self.shape_in(&shown(mid), style, None, None, Some(width)).width <= width + 0.5 {
+                fits = mid;
+            } else {
+                too_long = mid;
+            }
+        }
+        self.shape_in(&shown(fits), style, None, None, Some(width))
     }
 
     /// The height of one line of text in this style.
@@ -711,16 +812,24 @@ impl TextSystem {
         align_width: Option<f32>,
     ) -> ShapedText {
         let layout = self.layout_parley(text, style, spans, max_width, align_width, &[]);
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         {
-            let missing = macos::missing_families(&mut self.fonts, &layout, text);
+            let missing = apple::missing_families(&mut self.fonts, &layout, text, style.lang);
             if !missing.is_empty() {
                 self.substitutes.extend(missing.iter().map(|(_, name)| name.clone()));
                 // Retry once, before measuring, breaking or painting the final
                 // line. Leave every other cluster and all span styles intact.
                 let retry = self.layout_parley(text, style, spans, max_width, align_width, &missing);
+                if let Some(line_height) = tall(&retry, style) {
+                    let retry = self.layout_parley(text, TextStyle { line_height, ..style }, spans, max_width, align_width, &missing);
+                    return shaped_from_layout(&retry, text);
+                }
                 return shaped_from_layout(&retry, text);
             }
+        }
+        if let Some(line_height) = tall(&layout, style) {
+            let layout = self.layout_parley(text, TextStyle { line_height, ..style }, spans, max_width, align_width, &[]);
+            return shaped_from_layout(&layout, text);
         }
         shaped_from_layout(&layout, text)
     }
@@ -734,10 +843,18 @@ impl TextSystem {
         align_width: Option<f32>,
         missing: &[(Range<usize>, String)],
     ) -> Layout<u32> {
+        // iOS's families are opened as they are asked for.
+        #[cfg(target_os = "ios")]
+        for font in std::iter::once(style.font).chain(spans.iter().filter_map(|span| span.font)) {
+            if let Font::Family(name) = font {
+                ios::named(&mut self.fonts, name);
+            }
+        }
         let mut builder = self.layouts.ranged_builder(&mut self.fonts, text, 1.0, false);
         for property in style_properties(style) {
             builder.push_default(property);
         }
+        builder.push_default(StyleProperty::Locale(style.lang));
         if max_width.is_none() {
             builder.push_default(StyleProperty::TextWrapMode(TextWrapMode::NoWrap));
         } else {
@@ -774,6 +891,9 @@ impl TextSystem {
             TextAlign::Start => Alignment::Start,
             TextAlign::Center => Alignment::Center,
             TextAlign::End => Alignment::End,
+            TextAlign::Justify => Alignment::Justify,
+            TextAlign::Left => Alignment::Left,
+            TextAlign::Right => Alignment::Right,
         };
         layout.set_alignment(alignment, AlignmentOptions::default());
         // Text that does not wrap still breaks at the box width, for its
@@ -881,6 +1001,7 @@ impl TextSystem {
         Some(ShapedText {
             width,
             height: base.height,
+            rtl: false,
             across: [0.0, width],
             runs,
             shown: text.to_string(),
@@ -944,13 +1065,27 @@ pub fn mono_advance(size: f32, weight: f32) -> Option<f32> {
     INSPECT.with(|system| system.borrow_mut().mono_face(size.max(1.0), weight).map(|face| face.advance))
 }
 
+/// The weight that Bold Text asks for in place of `weight`: what iOS gives
+/// its own font (measured on iOS 27: Regular becomes Semibold, Medium Bold,
+/// Semibold Heavy, Bold Black, and the light ones one step more).
+pub(crate) fn bolder(weight: f32) -> f32 {
+    const STEPS: [(f32, f32); 7] = [(100.0, 200.0), (200.0, 300.0), (300.0, 400.0), (400.0, 600.0), (500.0, 700.0), (600.0, 800.0), (700.0, 900.0)];
+    if !weight.is_finite() || weight >= 700.0 {
+        return weight.max(900.0);
+    }
+    let w = weight.max(100.0);
+    let i = (((w - 100.0) / 100.0) as usize).min(5);
+    let ((a, from), (b, to)) = (STEPS[i], STEPS[i + 1]);
+    from + (to - from) * (w - a) / (b - a)
+}
+
 /// The `wght` the system font is drawn at for a CSS-style weight. On macOS
-/// these are the values CoreText picks for AppKit's named weights (Medium
+/// and iOS these are the values CoreText picks for the system's named weights (Medium
 /// is 510, Semibold 590, Heavy 860 in SF), interpolated between them, so
 /// "600" here looks like `NSFontWeightSemibold` there. Elsewhere the weight
 /// is used as written.
 pub fn system_weight(weight: f32) -> f32 {
-    if !cfg!(target_os = "macos") || !weight.is_finite() {
+    if !cfg!(any(target_os = "macos", target_os = "ios")) || !weight.is_finite() {
         return weight;
     }
     const ANCHORS: [(f32, f32); 9] = [
@@ -976,7 +1111,7 @@ pub fn system_weight(weight: f32) -> f32 {
 /// its hidden YAXS axis at 324.3; Semibold is wght 571.3), interpolated
 /// between AppKit's named weights. Elsewhere `(weight, 0)`.
 pub fn mono_weight(weight: f32) -> (f32, f32) {
-    if !cfg!(target_os = "macos") || !weight.is_finite() {
+    if !cfg!(any(target_os = "macos", target_os = "ios")) || !weight.is_finite() {
         return (weight, 0.0);
     }
     const ANCHORS: [(f32, f32, f32); 8] = [
@@ -1008,7 +1143,7 @@ fn weight_for(font: Font, weight: f32) -> f32 {
 /// hidden `YAXS`, which CoreText moves with the weight.
 fn variations(font: Font, size: f32, weight: f32) -> FontVariations<'static> {
     let mut axes = vec![FontVariation::new(Tag::new(b"opsz"), size)];
-    if font == Font::Mono && cfg!(target_os = "macos") {
+    if font == Font::Mono && cfg!(any(target_os = "macos", target_os = "ios")) {
         axes.push(FontVariation::new(Tag::new(b"YAXS"), mono_weight(weight).1));
     }
     FontVariations::List(Cow::Owned(axes))
@@ -1121,6 +1256,9 @@ pub fn families() -> Vec<String> {
     INSPECT.with(|system| {
         let mut system = system.borrow_mut();
         let mut names: Vec<String> = system.fonts.collection.family_names().filter(|n| !n.starts_with('.')).map(str::to_string).collect();
+        // Faces are opened there as they are used: ask the system.
+        #[cfg(target_os = "ios")]
+        names.extend(ios::installed().into_iter().filter(|n| !n.starts_with('.')));
         names.sort();
         names.dedup();
         names
@@ -1130,7 +1268,12 @@ pub fn families() -> Vec<String> {
 /// Whether a family by this name is installed, as [`Font::named`] would
 /// find it.
 pub fn has_family(name: &str) -> bool {
-    INSPECT.with(|system| system.borrow_mut().fonts.collection.family_id(name).is_some())
+    INSPECT.with(|system| {
+        let fonts = &mut system.borrow_mut().fonts;
+        #[cfg(target_os = "ios")]
+        ios::named(fonts, name);
+        fonts.collection.family_id(name).is_some()
+    })
 }
 
 /// The box the ink of `text` covers, set on one line in `font` (logical
@@ -1205,12 +1348,26 @@ pub fn ink_bounds(text: &str, font: Font, size: f32, weight: f32) -> Option<[f32
     ink
 }
 
+/// Scripts stacked higher than this many times the size (Burmese, Khmer) get
+/// lines as far apart as their font asks for, where the text says nothing of
+/// its own; the others all sit on the same lines, so that a list does not
+/// jump at a name in another alphabet.
+const TALL: f32 = 1.45;
+
+fn tall(layout: &Layout<u32>, style: TextStyle) -> Option<f32> {
+    if style.line_height != LINE_HEIGHT {
+        return None;
+    }
+    let runs = layout.lines().flat_map(|line| line.runs().map(|run| (run.font_metrics().ascent + run.font_metrics().descent) / run.font_size()).collect::<Vec<_>>());
+    Some(runs.fold(0.0, f32::max)).filter(|tallest| *tallest > TALL && tallest.is_finite())
+}
+
 /// PlainEditor takes one family stack for its entire value. Keep the
 /// requested face and symbol overrides ahead of native substitutes.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub(crate) fn field_fallback(fonts: &mut FontContext, layout: &Layout<u32>, text: &str, font: Font) -> Option<StyleProperty<'static, u32>> {
     let mut extra = Vec::new();
-    for (_, name) in macos::missing_families(fonts, layout, text) {
+    for (_, name) in apple::missing_families(fonts, layout, text, None) {
         if !extra.contains(&name) {
             extra.push(name);
         }
@@ -1325,5 +1482,8 @@ pub(crate) fn shaped_from_layout(layout: &Layout<u32>, shown: &str) -> ShapedTex
         decorations.push(LineDecorations::default());
     }
     let across = across.unwrap_or([0.0, layout.width()]);
-    ShapedText { width: layout.width(), height: layout.height(), across, runs, shown: shown.to_string(), edges, lines, decorations }
+    ShapedText { width: layout.width(), height: layout.height(), rtl: layout.is_rtl(), across, runs, shown: shown.to_string(), edges, lines, decorations }
 }
+
+#[cfg(test)]
+mod tests;

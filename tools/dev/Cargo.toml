@@ -1,0 +1,12 @@
+[package]
+name = "secant-dev"
+version = "0.0.1"
+edition = "2024"
+description = "Runs a Secant program and loads edits to its views into it: the driver behind tools/dev.sh."
+license = "MIT"
+publish = false
+
+# The workspace has no build output of its own to spare for this: it is
+# small, and compiled once.
+[dependencies]
+serde_json = "1"

@@ -9,14 +9,26 @@
 //! build sees it, and a value changed by a handler is adopted on the build
 //! after.
 
+pub(crate) mod composing;
+pub(crate) mod host;
+pub(crate) mod room;
+pub(crate) mod scrolled;
+pub(crate) mod spans;
+pub(crate) mod spell;
+
+use std::ops::Range;
 use std::rc::Rc;
 
 use parley::{PlainEditor, PlainEditorDriver};
 
+pub use composing::ComposeStyle;
+
+use crate::a11y::runs::{TextRun, plain_runs, text_runs};
+use crate::device::ReturnKey;
 use crate::input::{Handled, Key, KeyPress};
-use crate::scene::{Affine, Clip, Prim, Quad, Scene, Text};
-use crate::text::{ShapedText, TextStyle, TextSystem, shaped_from_layout, style_properties};
-use crate::theme::{Ink, Paint, Resolved, Theme, Under};
+use crate::scene::{Affine, Clip, Prim, Quad, Scene, Text, push_line};
+use crate::text::{LineStyle, ShapedText, TextStyle, TextSystem, shaped_from_layout, style_properties};
+use crate::theme::{Ink, Paint, Resolved, Syntax, Theme, Under};
 use crate::ui::{BLINK_HALF, NodeField, Queued, Ui};
 
 /// Width of the caret, logical pixels.
@@ -31,6 +43,17 @@ enum EditKind {
     Typing,
     Deleting,
     Other,
+}
+
+/// What the text was last scrolled to show: the selection's ends, the text
+/// and the room there is.
+#[derive(Clone, Copy, PartialEq)]
+struct Followed {
+    anchor: usize,
+    focus: usize,
+    revision: u64,
+    size: [f32; 2],
+    focused: bool,
 }
 
 #[derive(Clone)]
@@ -59,19 +82,41 @@ pub(crate) struct FieldEditor {
     /// The glyphs of the raw text (value plus any composition).
     shaped: Rc<ShapedText>,
     shaped_for: Option<(String, Option<f32>)>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     has_fallback: bool,
     /// Geometry in text coordinates, recomputed on change, not per frame.
     selection: Vec<[f32; 4]>,
     caret: Option<[f32; 4]>,
-    composing: Vec<[f32; 4]>,
+    composing: Vec<([f32; 4], ComposeStyle)>,
     ime: [f32; 4],
     seen: u64,
+    /// Its node, as of that build.
+    index: usize,
+    /// Goes up whenever the text or where it breaks changes.
+    revision: u64,
+    /// The selection, the text and the size the text was last scrolled for:
+    /// a finger may have scrolled it away since.
+    followed: Option<Followed>,
+    /// The caret moved the text, and its scroller has not heard.
+    pub(crate) led: bool,
+    /// How the parts of the composition show, in bytes from its start.
+    parts: Vec<(Range<usize>, ComposeStyle)>,
+    /// The field's own spans with a suggestion's faint ink added.
+    ghosted: Option<composing::Ghosted>,
+    /// Words the keyboard put other words for.
+    /// The app reads from right to left, which an empty field goes by.
+    mirrored: bool,
     /// A secure field's value: the editor holds one bullet per character.
     secret: Option<String>,
+    /// The text in runs for assistive technology, and the glyphs they were
+    /// taken with.
+    runs: std::cell::RefCell<Option<(Rc<ShapedText>, Rc<[TextRun]>)>>,
     /// What the edit in progress inserted, for keeping `secret` in step.
     inserted: Option<String>,
     read_only: bool,
+    /// Its text as `.spans(..)` styles it.
+    styled: Option<spans::Styled>,
+    pub(crate) spelling: spell::Spelling,
 }
 
 /// What a secure field shows for `text`.
@@ -128,16 +173,26 @@ impl FieldEditor {
             last: None,
             shaped: Rc::new(ShapedText::default()),
             shaped_for: None,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
             has_fallback: false,
             selection: Vec::new(),
             caret: None,
             composing: Vec::new(),
             ime: [0.0; 4],
             seen: 0,
+            index: 0,
+            revision: 0,
+            followed: None,
+            led: false,
+            parts: Vec::new(),
+            ghosted: None,
+            mirrored: false,
             secret: secure.then(String::new),
+            runs: Default::default(),
             inserted: None,
             read_only: false,
+            styled: None,
+            spelling: Default::default(),
         };
         field.set_style(style);
         field.show(text);
@@ -210,7 +265,7 @@ impl FieldEditor {
     fn set_style(&mut self, style: TextStyle) {
         self.style = style;
         self.shaped_for = None;
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         {
             self.has_fallback = false;
         }
@@ -257,12 +312,13 @@ impl FieldEditor {
     }
 
     /// Bring glyphs and geometry up to date with the editor, and scroll to
-    /// keep the caret in view. Re-shapes only when the text or the wrap
+    /// keep the caret in view, or the start of a line nobody types in.
+    /// Re-shapes only when the text or the wrap
     /// width changed, never for a caret move.
-    fn refresh(&mut self, ts: &mut TextSystem) {
+    fn refresh(&mut self, ts: &mut TextSystem, focused: bool) {
         let width = self.multiline.then_some(self.width.max(1.0));
         let key = (self.editor.raw_text().to_string(), width);
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         if self.has_fallback && self.shaped_for.as_ref().is_some_and(|old| old.0 != key.0) {
             self.set_style(self.style);
         }
@@ -270,7 +326,7 @@ impl FieldEditor {
         if self.shaped_for.as_ref() != Some(&key) {
             // Reflow the editor itself so its caret, selection, IME and
             // scroll geometry use the very same advances as the glyphs.
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
             if let Some(layout) = self.editor.try_layout()
                 && let Some(property) = crate::text::field_fallback(&mut ts.fonts, layout, &key.0, self.style.font)
             {
@@ -282,45 +338,80 @@ impl FieldEditor {
                 self.shaped = Rc::new(shaped_from_layout(layout, &key.0));
             }
             self.shaped_for = Some(key);
+            self.revision += 1;
             ts.shapes += 1;
         }
         self.selection = self.editor.selection_geometry().into_iter().map(|(b, _)| rect(b)).collect();
         let collapsed = self.editor.raw_selection().is_collapsed();
         self.caret = if collapsed { self.editor.cursor_geometry(CARET).map(rect) } else { None };
-        self.composing.clear();
-        if let Some(range) = self.editor.raw_compose().clone()
-            && let Some(layout) = self.editor.try_layout()
-        {
-            let selection = parley::Selection::new(
-                parley::Cursor::from_byte_index(layout, range.start, parley::Affinity::Downstream),
-                parley::Cursor::from_byte_index(layout, range.end, parley::Affinity::Upstream),
-            );
-            selection.geometry_with(layout, |b, _| self.composing.push(rect(b)));
-        }
+        self.measure_composing();
         self.ime = rect(self.editor.ime_cursor_area());
-        self.follow_caret();
+        self.follow_caret(focused);
     }
 
-    fn follow_caret(&mut self) {
+    /// Scroll the text so that the end of the selection that moved is in
+    /// view, or the line's start while the field isn't focused. Nothing moved:
+    /// only keep within the text, wherever a finger has scrolled it.
+    fn follow_caret(&mut self, focused: bool) {
         let Some(layout) = self.editor.try_layout() else { return };
-        let focus = rect(self.editor.raw_selection().focus().geometry(layout, CARET));
-        let (axis, view, start, size, extent) = if self.multiline {
-            (1, self.height, focus[1], focus[3], self.shaped.height)
-        } else {
-            (0, self.width, focus[0], CARET, self.shaped.width + CARET)
+        let selection = self.editor.raw_selection();
+        let now = Followed {
+            anchor: selection.anchor().index(),
+            focus: selection.focus().index(),
+            revision: self.revision,
+            size: [self.width, self.height],
+            focused,
         };
+        let before = self.followed.replace(now);
+        // A handle dragged at the start leaves the focus where it was.
+        let end = match before {
+            Some(was) if was.focus == now.focus && was.anchor != now.anchor => selection.anchor(),
+            _ => selection.focus(),
+        };
+        let (axis, view, extent) = self.span();
         let mut scroll = self.scroll[axis];
-        if start < scroll {
-            scroll = start;
-        } else if start + size > scroll + view {
-            scroll = start + size - view;
+        if before != Some(now) && !focused && axis == 0 {
+            scroll = if self.reads_rtl() { extent } else { 0.0 };
+        } else if before != Some(now) {
+            let caret = rect(end.geometry(layout, CARET));
+            let (start, size) = if axis == 1 { (caret[1], caret[3]) } else { (caret[0], CARET) };
+            if start < scroll {
+                scroll = start;
+            } else if start + size > scroll + view {
+                scroll = start + size - view;
+            }
         }
-        self.scroll[axis] = scroll.clamp(0.0, (extent - view).max(0.0));
+        let (min, max) = self.scroll_range(view, extent);
+        let scroll = scroll.clamp(min, max);
+        self.led |= self.scroll[axis] != scroll;
+        self.scroll[axis] = scroll;
         self.scroll[1 - axis] = 0.0;
     }
 
+    /// The axis the text scrolls along, how much of it shows, and how long
+    /// it is.
+    fn span(&self) -> (usize, f32, f32) {
+        if self.multiline { (1, self.height, self.shaped.height) } else { (0, self.width, self.shaped.width + CARET) }
+    }
+
+    /// How far the text can be scrolled. One line that reads from the right
+    /// and is shorter than the field stands at its right edge, scrolled to
+    /// less than nothing.
+    fn scroll_range(&self, view: f32, extent: f32) -> (f32, f32) {
+        let spare = extent - view;
+        if spare < 0.0 && !self.multiline && self.reads_rtl() { (spare, spare) } else { (0.0, spare.max(0.0)) }
+    }
+
+    /// Whether the text's lines read from right to left: what its first
+    /// letter says, or the app while there is none.
+    fn reads_rtl(&self) -> bool {
+        let empty = self.editor.raw_text().is_empty();
+        if empty { self.mirrored } else { self.editor.try_layout().is_some_and(|layout| layout.is_rtl()) }
+    }
+
     fn record(&mut self, before: Snap, kind: EditKind) {
-        if before.text == self.value_text() {
+        let now = self.value_text();
+        if before.text == now {
             return;
         }
         let coalesce = kind != EditKind::Other && self.last == Some(kind);
@@ -403,13 +494,15 @@ pub(crate) fn paint(
     lit: Under,
     opacity: f32,
     focused: bool,
+    fade: Option<[f32; 2]>,
 ) -> Resolved {
     let content = content_rect(rect, padding);
     // A pixel of slack so a caret at either end is not cut in half.
-    let area = Clip { xf, ..Clip::rounded([content[0] - 1.0, content[1], content[2] + 2.0, content[3]], 0.0) }
-        .within(clip);
+    let area = Clip::new([content[0] - 1.0, content[1], content[2] + 2.0, content[3]], [0.0; 4], false, xf)
+        .within(clip, &mut scene.clips);
     let origin = [content[0] - editor.scroll[0], content[1] - editor.scroll[1]];
     let at = |r: [f32; 4]| [origin[0] + r[0], origin[1] + r[1], r[2], r[3]];
+    let faded = |width: f32| fade.and_then(|fade| crate::look::fade_span(content[0], content[2], width - editor.scroll[0], fade));
     let quad = |rect: [f32; 4], color: [f32; 4]| {
         Prim::Quad(Quad { clip: Some(area), xf, ..Quad::new(rect, color) })
     };
@@ -423,7 +516,7 @@ pub(crate) fn paint(
     }
     let empty = editor.editor.raw_text().is_empty();
     if empty && !field.placeholder.is_empty() {
-        let mut faint = theme.paint_over(Paint::Ink(Ink::Faint), lit);
+        let mut faint = theme.paint_over(field.placeholder_ink, lit);
         faint.alpha *= opacity;
         scene.prims.push(Prim::Text(Text {
             origin,
@@ -432,22 +525,56 @@ pub(crate) fn paint(
             clip: Some(area),
             xf,
             inks: Default::default(),
-            fade: None,
+            fade: faded(field.placeholder_shaped.width),
         }));
     } else if !empty {
+        let over = |paint: Paint| {
+            let mut color = theme.paint_over(paint, lit);
+            color.alpha *= opacity;
+            color.premultiplied()
+        };
+        let mut inks = crate::scene::Span { start: scene.inks.len() as u32, len: 0 };
+        let styled = editor.styled.as_ref();
+        if let Some(styled) = styled {
+            for &(i, r) in &styled.backgrounds {
+                let Some(paint) = styled.spans[i as usize].background else { continue };
+                scene.prims.push(quad(at(r), over(paint)));
+            }
+            for span in &styled.spans {
+                scene.inks.push(span.ink.map_or(ink.premultiplied(), over));
+            }
+            inks.len = styled.spans.len() as u32;
+        }
         scene.prims.push(Prim::Text(Text {
             origin,
-            shaped: editor.shaped.clone(),
+            shaped: styled.map_or(&editor.shaped, |styled| &styled.shaped).clone(),
             color: ink.premultiplied(),
             clip: Some(area),
             xf,
-            inks: Default::default(),
-            fade: None,
+            inks,
+            fade: faded(editor.shaped.width),
         }));
+        // Lines go over the glyphs (a strikethrough crosses them).
+        for &(i, through, r) in styled.iter().flat_map(|styled| &styled.lines) {
+            let span = &styled.expect("it has lines").spans[i as usize];
+            let (paint, style) = if through { (span.ink, LineStyle::Single) } else { (span.underline, span.underline_style) };
+            push_line(scene, at(r), style, paint.map_or(ink.premultiplied(), over), Some(area), xf);
+        }
+        if !editor.spelling.marks.is_empty() {
+            let wrong = over(Paint::Ink(Ink::Syntax(Syntax::Misspelled)));
+            for mark in &editor.spelling.marks {
+                push_line(scene, at(*mark), LineStyle::Curly, wrong, Some(area), xf);
+            }
+        }
     }
-    for composing in &editor.composing {
+    for (composing, style) in &editor.composing {
         let r = at(*composing);
-        scene.prims.push(quad([r[0], r[1] + r[3] - 1.5, r[2], 1.0], ink.premultiplied()));
+        let line = match style {
+            ComposeStyle::Marked => 1.0,
+            ComposeStyle::Chosen => 2.0,
+            ComposeStyle::Suggested => continue,
+        };
+        scene.prims.push(quad([r[0], r[1] + r[3] - 0.5 - line, r[2], line], ink.premultiplied()));
     }
     if focused
         && editor.caret_on()
@@ -464,7 +591,7 @@ impl Ui {
     pub(crate) fn sync_fields(&mut self) {
         let build = self.store.build;
         let mut problems = Vec::new();
-        for node in &self.nodes {
+        for (index, node) in self.nodes.iter().enumerate() {
             let Some(field) = &node.field else { continue };
             let Some(value) = self.store.get_ref::<String>(field.value) else {
                 problems.push(format!(
@@ -492,9 +619,12 @@ impl Ui {
                 }
             };
             editor.seen = build;
+            editor.index = index;
             editor.read_only = field.options.read_only;
-            if editor.style != field.style {
-                editor.set_style(field.style);
+            editor.mirrored = self.store.device.preferences.right_to_left;
+            let style = field.style;
+            if editor.style != style {
+                editor.set_style(style);
             }
             if (editor.width, editor.height) != (content[2], content[3]) {
                 editor.width = content[2];
@@ -507,10 +637,48 @@ impl Ui {
                 editor.driver(&mut self.text).move_to_text_end();
                 editor.last = None;
             }
-            editor.refresh(&mut self.text);
+            editor.refresh(&mut self.text, self.focused.as_deref() == Some(node.path.as_str()));
         }
         self.editors.retain(|_, editor| editor.seen == build);
         self.store.diagnostics.extend(problems);
+    }
+
+    /// Before a paint: style and check the text the fields have now.
+    pub(crate) fn dress_fields(&mut self) {
+        let mut editors = std::mem::take(&mut self.editors);
+        let mut speller = self.speller.take();
+        let mut problems = Vec::new();
+        for (path, editor) in &mut editors {
+            let Some(field) = self.nodes.get(editor.index).and_then(|node| node.field.as_ref()) else { continue };
+            match &editor.dressing(&field.spans) {
+                Some(of) if !editor.is_secure() => {
+                    let layout = editor.editor.try_layout();
+                    if spans::Styled::refresh(&mut editor.styled, of, &editor.shaped, layout, editor.editor.raw_text()) {
+                        problems.push(format!(
+                            "`{path}`: a field's `.spans(..)` change what is painted: ink, background and lines. \
+                             Weight, italic and font would move the letters and are left out."
+                        ));
+                    }
+                }
+                _ => editor.styled = None,
+            }
+            let options = field.options;
+            let check = options.spell_check.unwrap_or(field.multiline) && !options.read_only && !editor.is_secure();
+            if let Some(speller) = speller.as_deref_mut().filter(|_| check) {
+                let focused = self.focused.as_deref() == Some(path.as_str());
+                let hold = editor.editor.raw_compose().clone().or_else(|| {
+                    let caret = editor.editor.raw_selection();
+                    let typing = matches!(editor.last, Some(EditKind::Typing | EditKind::Deleting));
+                    (focused && typing && caret.is_collapsed()).then(|| caret.focus().index()..caret.focus().index())
+                });
+                editor.spelling.refresh(speller, &editor.shaped, editor.editor.raw_text(), focused, hold);
+            } else if !editor.spelling.marks.is_empty() {
+                editor.spelling.forget();
+            }
+        }
+        self.editors = editors;
+        self.speller = speller;
+        problems.into_iter().for_each(|problem| self.diagnose(problem));
     }
 
     pub(crate) fn advance_caret(&mut self, dt: f32) {
@@ -532,8 +700,18 @@ impl Ui {
         edit: impl FnOnce(&mut FieldEditor, &mut TextSystem, &mut Ui2),
     ) -> bool {
         let Some(path) = self.focused_field() else { return false };
+        self.edit_in(&path, kind, edit)
+    }
+
+    /// The same for the field at `path`, whether or not it has focus.
+    fn edit_in(
+        &mut self,
+        path: &str,
+        kind: Option<EditKind>,
+        edit: impl FnOnce(&mut FieldEditor, &mut TextSystem, &mut Ui2),
+    ) -> bool {
         let mut extra = Ui2 { clipboard: &mut *self.store.clipboard.0, yank: &mut self.yank };
-        let Some(editor) = self.editors.get_mut(&path) else { return false };
+        let Some(editor) = self.editors.get_mut(path) else { return false };
         let before = editor.snap();
         let secret = editor.secret_before();
         edit(editor, &mut self.text, &mut extra);
@@ -542,21 +720,31 @@ impl Ui {
             // Nothing edits a read-only field: put back what was there.
             editor.restore(&before, &mut self.text);
         }
+        let now = editor.snap();
+        let moved = (now.anchor, now.focus) != (before.anchor, before.focus);
+        // Typing what is selected already leaves the text as it was.
+        let retyped = kind.is_some() && moved;
         match kind {
             Some(kind) => editor.record(before, kind),
-            None => editor.last = None,
+            // A caret moved away starts a new step to undo; one told to stay
+            // where it is does not.
+            None if moved || now.text != before.text => editor.last = None,
+            None => {}
         }
         editor.blink = 0.0;
-        editor.refresh(&mut self.text);
+        editor.refresh(&mut self.text, true);
         let value = editor.value_text();
         let id = editor.value;
-        if self.store.get_ref::<String>(id).is_some_and(|current| *current != value) {
-            if let Some(on_edit) = self.node(&path).and_then(|node| node.field.as_ref()?.on_edit.clone()) {
+        let changed = self.store.get_ref::<String>(id).is_some_and(|current| *current != value);
+        if changed || retyped {
+            if let Some(on_edit) = self.node(path).and_then(|node| node.field.as_ref()?.on_edit.clone()) {
                 let text = value.clone();
                 self.queue.push(Queued::Press(Rc::new(move |act| on_edit(act, &text))));
             }
-            // The same write `State::set` makes from a handler.
-            self.store.with_mut::<String>(id, |state| *state = value);
+            if changed {
+                // The same write `State::set` makes from a handler.
+                self.store.with_mut::<String>(id, |state| *state = value);
+            }
         }
         true
     }
@@ -575,6 +763,7 @@ impl Ui {
 
     pub(crate) fn commit(&mut self, text: &str) -> Handled {
         if let Some(handler) = self.text_target() {
+            self.composed = None;
             return self.send_text(handler, crate::TextInput::Commit(text.to_string()));
         }
         let Some(path) = self.focused_field() else {
@@ -603,8 +792,17 @@ impl Ui {
     }
 
     pub(crate) fn compose(&mut self, text: &str, selection: Option<(usize, usize)>) -> Handled {
+        self.compose_styled(text, selection, &[])
+    }
+
+    /// [`Input::Compose`](crate::Input::Compose) from an input method that
+    /// says how the parts of its text show: the clause being converted, or a
+    /// suggestion for what may come next. `parts` are byte ranges of `text`;
+    /// the rest is [`ComposeStyle::Marked`].
+    pub fn compose_styled(&mut self, text: &str, selection: Option<(usize, usize)>, parts: &[(Range<usize>, ComposeStyle)]) -> Handled {
         if let Some(handler) = self.text_target() {
             let selection = selection.map(|(a, b)| (floor_boundary(text, a), floor_boundary(text, b)));
+            self.composed = self.focused.clone().filter(|_| !text.is_empty()).map(|path| (path, text.to_string()));
             return self.send_text(handler, crate::TextInput::Compose { text: text.to_string(), selection });
         }
         let Some(path) = self.focused_field() else {
@@ -623,6 +821,7 @@ impl Ui {
         }
         let text = clean(text, editor.multiline);
         let selection = selection.map(|(a, b)| (floor_boundary(&text, a), floor_boundary(&text, b)));
+        let parts = parts.iter().map(|(range, style)| (floor_boundary(&text, range.start)..floor_boundary(&text, range.end), *style)).collect();
         // A composition is not part of the value: no undo step, no write.
         self.edit_focused(None, |editor, ts, _| {
             let mut driver = editor.driver(ts);
@@ -631,6 +830,7 @@ impl Ui {
             } else {
                 driver.set_compose(&text, selection);
             }
+            editor.parts = parts;
         });
         Handled::Yes
     }
@@ -685,8 +885,12 @@ impl Ui {
 
     /// The focused field's composition as `(location, length)` in UTF-16
     /// code units, for `markedRange` and `hasMarkedText`. `None` when nothing
-    /// is being composed.
+    /// is being composed. An `.on_text` element's counts from zero: what
+    /// surrounds it is the app's to know.
     pub fn focused_field_marked_utf16(&self) -> Option<(usize, usize)> {
+        if let Some((_, text)) = self.composed.as_ref().filter(|(path, _)| self.focused.as_ref() == Some(path)) {
+            return Some((0, text.encode_utf16().count()));
+        }
         let editor = self.focused_document()?;
         let range = editor.editor.raw_compose().as_ref()?;
         Some(utf16_range(editor.editor.raw_text(), range.start, range.end))
@@ -736,10 +940,8 @@ impl Ui {
         self.edit_focused(None, |editor, ts, _| {
             let (lx, ly) = editor.local(content, x, y);
             let multiline = editor.multiline;
+            editor.settle(ts);
             let mut driver = editor.driver(ts);
-            if driver.editor.is_composing() {
-                driver.finish_compose();
-            }
             match count {
                 1 if extend => driver.extend_selection_to_point(lx, ly),
                 1 => driver.move_to_point(lx, ly),
@@ -772,7 +974,7 @@ impl Ui {
             editor.driver(&mut self.text).select_all();
             editor.blink = 0.0;
             editor.last = None;
-            editor.refresh(&mut self.text);
+            editor.refresh(&mut self.text, self.focused.as_deref() == Some(path));
         }
     }
 
@@ -781,19 +983,36 @@ impl Ui {
     pub(crate) fn select_range_in(&mut self, path: &str, anchor: usize, focus: usize) {
         if let Some(editor) = self.editors.get_mut(path) {
             let text = editor.value_text();
-            let (anchor, focus) = (floor_boundary(&text, anchor), floor_boundary(&text, focus));
+            // A secure field's editor holds a bullet for each character.
+            let shown = |byte: usize| {
+                let byte = floor_boundary(&text, byte);
+                if editor.is_secure() { mask(&text[..byte]).len() } else { byte }
+            };
+            let (anchor, focus) = (shown(anchor), shown(focus));
             editor.driver(&mut self.text).select_byte_range(anchor, focus);
             editor.blink = 0.0;
             editor.last = None;
-            editor.refresh(&mut self.text);
+            editor.refresh(&mut self.text, self.focused.as_deref() == Some(path));
         }
     }
 
     /// Commit any composition in the field at `path`, as when it loses focus.
     pub(crate) fn finish_composing(&mut self, path: &str) {
+        self.finish_text(path);
         let composing = self.editors.get(path).is_some_and(|editor| editor.editor.is_composing());
         if composing && self.focused.as_deref() == Some(path) {
-            self.edit_focused(Some(EditKind::Other), |editor, ts, _| editor.driver(ts).finish_compose());
+            self.edit_focused(Some(EditKind::Other), |editor, ts, _| editor.settle(ts));
+        }
+    }
+
+    /// The same for the `.on_text` element at `path`, which is told to
+    /// commit it.
+    pub(crate) fn finish_text(&mut self, path: &str) {
+        if let Some((_, text)) = self.composed.take_if(|(composing, _)| composing == path)
+            && self.focused.as_deref() == Some(path)
+            && let Some(handler) = self.text_target()
+        {
+            self.send_text(handler, crate::TextInput::Commit(text));
         }
     }
 
@@ -904,9 +1123,17 @@ impl Ui {
                 Some(Handled::Yes)
             }
             Key::Enter if !multiline && (plain || m == crate::input::Modifiers::SHIFT) => {
-                let submit = self.nodes[index].field.as_ref()?.on_submit.clone()?;
-                self.finish_composing(&path);
-                self.queue.push(Queued::Press(submit));
+                let field = self.nodes[index].field.as_ref()?;
+                match (field.on_submit.clone(), field.options.traits.return_key) {
+                    (Some(submit), _) => {
+                        self.finish_composing(&path);
+                        self.queue.push(Queued::Press(submit));
+                    }
+                    (None, ReturnKey::Return) => return None,
+                    // What the key says, for a field that says nothing else.
+                    (None, ReturnKey::Next) if self.focus_next_field(shift) => {}
+                    (None, _) => self.blur(),
+                }
                 Some(Handled::Yes)
             }
             // The emacs keys every macOS text view understands.
@@ -1024,6 +1251,34 @@ impl FieldEditor {
     pub(crate) fn a11y_shown(&self) -> (&str, usize, usize) {
         let selection = self.editor.raw_selection();
         (self.editor.raw_text(), selection.anchor().index(), selection.focus().index())
+    }
+
+    /// The text as shown, in runs, relative to its own top-left.
+    pub(crate) fn a11y_runs(&self) -> Rc<[TextRun]> {
+        let mut kept = self.runs.borrow_mut();
+        if let Some((of, runs)) = &*kept
+            && Rc::ptr_eq(of, &self.shaped)
+        {
+            return runs.clone();
+        }
+        let text = self.editor.raw_text();
+        let runs: Rc<[TextRun]> = match self.editor.try_layout() {
+            Some(layout) => text_runs(layout, text).into(),
+            None => plain_runs(text).into(),
+        };
+        *kept = Some((self.shaped.clone(), runs.clone()));
+        runs
+    }
+
+    /// The byte of the value that the byte `shown` of the text as shown
+    /// stands for: a secure field shows a bullet for each character.
+    pub(crate) fn a11y_value_byte(&self, shown: usize) -> usize {
+        let text = self.editor.raw_text();
+        let shown = floor_boundary(text, shown);
+        match &self.secret {
+            Some(secret) => char_byte(secret, text[..shown].chars().count()),
+            None => floor_boundary(&self.value_text(), shown),
+        }
     }
 }
 

@@ -285,3 +285,47 @@ fn hostile_styles_do_not_panic() {
     }
 }
 
+
+/// Justified lines end at the width, the last of a paragraph where its
+/// words do, and carets stand between the words as drawn.
+#[test]
+fn justified_lines_fill_the_width() {
+    const WORDS: &str = "The quick brown fox jumps over the lazy dog and runs through the wood\nThen it rests";
+    let view = |align: TextAlign| {
+        let mut ui = Ui::new(ThemeSpec { seed: Seed::new(0.3, 0.6, 265.0), appearance: Appearance::Light }, move |_| {
+            column().padding(10.0).child(text(WORDS).wrap().width(180.0).text_align(align))
+        });
+        ui.frame(200.0, 160.0, 0.016);
+        if let (Some(out), TextAlign::Justify) = (std::env::var_os("SECANT_PICTURES"), align) {
+            secant::gpu::snapshot(ui.scene(), 200.0, 160.0, 2.0).unwrap().write_png(std::path::Path::new(&out).join("justified.png")).unwrap();
+        }
+        ui.scene().texts().next().unwrap().shaped.clone()
+    };
+    let (start, full) = (view(TextAlign::Start), view(TextAlign::Justify));
+    assert_eq!(start.lines, full.lines, "it breaks where it would");
+    let right = |shaped: &secant::text::ShapedText, line: usize| {
+        let mut end = 0.0_f32;
+        // Without the space the line broke at, which hangs.
+        let text = shaped.shown.trim_end();
+        for (at, c) in text.char_indices().filter(|(_, c)| !c.is_whitespace()) {
+            shaped.range_rects(at..at + c.len_utf8(), |on, r| if on == line { end = end.max(r[0] + r[2]) });
+        }
+        end
+    };
+    let lines = full.lines.len();
+    assert!(lines >= 4);
+    let ends_paragraph = |line| line == lines - 1 || line == lines - 2;
+    for line in 0..lines {
+        let (was, is) = (right(&start, line), right(&full, line));
+        if ends_paragraph(line) {
+            assert!((was - is).abs() < 0.01, "line {line} ends its paragraph: {was} and {is}");
+        } else {
+            assert!(was < 179.0 && (is - 180.0).abs() < 0.6, "line {line} reaches {is}, was {was}");
+        }
+    }
+    // The glyphs are where the carets say: the first line's last letter is
+    // near the width (the space it broke at hangs past it).
+    let letters = full.runs.iter().flat_map(|r| r.glyphs.iter()).filter(|g| g.2 < full.lines[0][1] && g.1 < 179.0);
+    let last = letters.map(|g| g.1).fold(0.0, f32::max);
+    assert!(last > right(&start, 0).max(165.0), "{last}");
+}

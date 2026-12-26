@@ -33,6 +33,31 @@ impl Spring {
         Spring { omega: std::f32::consts::TAU / duration, zeta: 1.0 - bounce, delay: 0.0 }
     }
 
+    /// The two numbers Apple's designers use: `response`, roughly how many
+    /// seconds it takes to reach its target, and `damping`, where 1 arrives
+    /// without overshoot, less than 1 overshoots and more than 1 lags. A
+    /// sheet is (0.3, 0.8), moving something (0.4, 1.0).
+    ///
+    /// ```
+    /// use secant::motion::Spring;
+    /// assert_eq!(Spring::response(0.4, 1.0), Spring::new(0.4, 0.0));
+    /// ```
+    pub const fn response(response: f32, damping: f32) -> Self {
+        let mut spring = Spring::new(response, 0.0);
+        spring.zeta = if damping > 0.05 { if damping < 10.0 { damping } else { 10.0 } } else { 0.05 };
+        spring
+    }
+
+    /// The same spring, stiff enough that something arriving at `speed`
+    /// (points a second) from `distance` points away does not run past.
+    pub(crate) fn no_overshoot(mut self, distance: f32, speed: f32) -> Self {
+        self.zeta = 1.0;
+        if distance.abs() > 1e-3 {
+            self.omega = self.omega.max(speed.abs() / distance.abs());
+        }
+        self
+    }
+
     /// Wait `seconds` after a target changes before moving toward it: for
     /// staged motion (a body arriving a beat after its container). A target
     /// that changes again while waiting restarts the wait. Clamped to
@@ -141,6 +166,9 @@ impl Sprung {
     pub fn step(&mut self, target: f32, spring: Spring, dt: f32, rest: f32) -> bool {
         let x0 = self.value - target;
         let v0 = self.velocity;
+        // Closer than a number this large can say is home: it would go on
+        // for ever, and its frames with it.
+        let rest = rest.max(target.abs() * 8.0 * f32::EPSILON);
         if x0.abs() < rest && v0.abs() < rest * 10.0 {
             *self = Sprung::at(target);
             return false;
@@ -154,6 +182,13 @@ impl Sprung {
             let x = decay * (x0 * cos + b * sin);
             let v = decay * ((b * wd - z * w * x0) * cos - (x0 * wd + z * w * b) * sin);
             (x, v)
+        } else if z > 1.001 {
+            let root = w * (z * z - 1.0).sqrt();
+            let (slow, fast) = (root - z * w, -root - z * w);
+            let a = (v0 - fast * x0) / (slow - fast);
+            let b = x0 - a;
+            let (es, ef) = ((slow * dt).exp(), (fast * dt).exp());
+            (a * es + b * ef, a * slow * es + b * fast * ef)
         } else {
             let decay = (-w * dt).exp();
             let b = v0 + w * x0;
@@ -163,6 +198,78 @@ impl Sprung {
         self.velocity = v;
         true
     }
+}
+
+/// A finger let it go without speed, or a tap sent it: no overshoot.
+pub const SETTLE: Spring = Spring::response(0.3, 1.0);
+/// A finger threw it. It may pass its place by a hair, which is felt more
+/// than seen: 1.3 points for one thrown at 1000 a second from 200 away.
+pub const THROW: Spring = Spring::response(0.3, 0.85);
+
+/// How much of its speed something thrown keeps each millisecond: a scroll
+/// view's normal rate (`UIScrollView.DecelerationRate.normal`).
+pub const DECELERATE: f64 = 0.998;
+/// The quick rate, for pages and carousels (`DecelerationRate.fast`).
+pub const DECELERATE_FAST: f64 = 0.99;
+
+/// Slower than this, points a second, something thrown has stopped.
+pub(crate) const STOPPED: f64 = 10.0;
+/// How what went past an end comes back to it: as `UIScrollView` does.
+pub(crate) const RETURN: Spring = Spring::new(0.575, 0.0);
+
+/// Something thrown at `velocity` (points a second), `seconds` later: how
+/// far it has come and how fast it still goes. `v(t) = v0·d^(1000t)`, and
+/// the distance is its integral, so any number of steps adds up to one.
+pub fn decelerate(velocity: f64, rate: f64, seconds: f64) -> (f64, f64) {
+    let k = 1000.0 * rate.clamp(1e-6, 0.999_999).ln();
+    let left = (k * seconds.max(0.0)).exp();
+    (velocity * (left - 1.0) / k, velocity * left)
+}
+
+/// How far something let go at `velocity` (points a second) travels before
+/// it stops, at [`DECELERATE`]: add it to where it is, and choose where to
+/// settle from there instead of from where the finger left.
+///
+/// ```
+/// use secant::motion::project;
+/// assert!((project(1000.0) - 499.5).abs() < 0.1);
+/// ```
+pub fn project(velocity: f32) -> f32 {
+    project_at(velocity, DECELERATE)
+}
+
+/// [`project`] at another rate.
+pub fn project_at(velocity: f32, rate: f64) -> f32 {
+    (-(velocity as f64) / (1000.0 * rate.clamp(1e-6, 0.999_999).ln())) as f32
+}
+
+/// How stiff a rubber band is: the share of a small pull that shows.
+const RUBBER: f32 = 0.55;
+
+/// How far something shows past its end when pulled `past` it, in a view
+/// `size` long: a little over half at first, less and less further out, and
+/// never more than `size`. `UIScrollView`'s curve. Works both ways.
+pub fn rubber_band(past: f32, size: f32) -> f32 {
+    if !(past.is_finite() && size > 0.0) {
+        return 0.0;
+    }
+    let over = past.abs();
+    ((1.0 - 1.0 / (over * RUBBER / size + 1.0)) * size).copysign(past)
+}
+
+/// The pull that shows as `shown` past the end: [`rubber_band`] undone.
+pub fn rubber_band_pull(shown: f32, size: f32) -> f32 {
+    if !(shown.is_finite() && size > 0.0) {
+        return 0.0;
+    }
+    let share = (shown.abs() / size).min(0.999);
+    (size / RUBBER * (1.0 / (1.0 - share) - 1.0)).copysign(shown)
+}
+
+/// How fast the content moves for a finger moving at 1, `past` the end.
+pub(crate) fn rubber_band_slope(past: f32, size: f32) -> f32 {
+    let d = past.abs() * RUBBER / size.max(1e-3) + 1.0;
+    RUBBER / (d * d)
 }
 
 /// Fixed-timestep stepping fed by the host clock: for motion that must be

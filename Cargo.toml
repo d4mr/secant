@@ -4,11 +4,20 @@ version = "0.0.1"
 edition = "2024"
 description = "An embed-first, GPU-rendered UI framework: plain view functions, named state, first-class color."
 license = "MIT"
-publish = false
+rust-version = "1.95"
+repository = "https://github.com/d4mr/secant"
+homepage = "https://tangent.place/secant/"
+keywords = ["gui", "ui", "gpu", "framework", "macos"]
+categories = ["gui", "graphics", "rendering"]
+exclude = ["/.cargo", "/.gitignore", "/tools"]
+
+[package.metadata.docs.rs]
+features = ["macos-embed", "inspector"]
+targets = ["aarch64-apple-darwin"]
 
 [workspace]
 # The core at the root, and the crates built on it beside it.
-members = [".", "kit", "editor", "shell"]
+members = [".", "kit", "editor", "shell", "ios", "tools/dev"]
 
 [features]
 default = ["gpu"]
@@ -20,6 +29,12 @@ gpu = ["dep:wgpu", "dep:bytemuck", "dep:pollster", "dep:swash", "dep:objc2", "de
 macos-embed = ["dep:accesskit_macos"]
 # Run in a browser, compiled to WebAssembly.
 web = ["dep:web-time"]
+# For development, never in a release: an overlay that shows the element
+# under the pointer and where frames spend their time (Command-Shift-I).
+inspector = []
+# Load edited views into the running program, state kept (`tools/dev.sh`).
+# A release build with it does not compile.
+hot-reload = ["inspector"]
 
 [dependencies]
 taffy = "0.15"
@@ -47,6 +62,14 @@ objc2-metal = { version = "0.3", optional = true, default-features = false, feat
 objc2-io-surface = { version = "0.3", optional = true, default-features = false, features = ["std", "IOSurfaceRef", "IOSurfaceTypes", "objc2"] }
 objc2-quartz-core = { version = "0.3", optional = true, default-features = false, features = ["std", "CALayer", "CAMetalLayer", "CABase", "objc2-metal", "objc2-core-foundation"] }
 
+# Fonts are opened as text needs them, and glyphs in Apple's own formats
+# (emoji, PingFang) are drawn by CoreText: `text::ios`, `gpu::coretext`.
+[target.'cfg(target_os = "ios")'.dependencies]
+objc2-core-text = { version = "0.3", default-features = false, features = ["std", "CTFont", "CTFontDescriptor", "CTFontManager", "CTFontTraits", "objc2-core-graphics"] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGBitmapContext", "CGContext", "CGColorSpace", "CGImage"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFArray", "CFCGTypes", "CFData", "CFDictionary", "CFNumber", "CFString", "CFURL"] }
+memmap2 = "0.9"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 # Same bindings as Fontique, including when shaping without a GPU.
 objc2-core-text = { version = "0.3", default-features = false, features = ["CTFont"] }
@@ -71,9 +94,12 @@ accesskit_consumer = "0.38"
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 core-text = "21"
 core-graphics = "0.24"
-core-foundation = "0.10"
 # A real NSView for `tests/macos_access.rs`.
 objc2 = "0.6"
+
+# A real IOSurface for `tests/io_surface.rs`.
+[target.'cfg(target_vendor = "apple")'.dev-dependencies]
+core-foundation = "0.10"
 
 # AppKit wants the main thread, which the test harness does not run on.
 [[test]]
@@ -83,6 +109,11 @@ required-features = ["macos-embed"]
 
 [[example]]
 name = "tabs"
+required-features = ["gpu"]
+
+# Touch, gestures and live values, played back headless.
+[[example]]
+name = "touch"
 required-features = ["gpu"]
 
 # The demo app as a C library, loaded by the Objective-C host in examples/host.

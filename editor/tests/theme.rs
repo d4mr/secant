@@ -6,7 +6,7 @@
 
 use secant::color::{self, Seed};
 use secant::theme::{Appearance, Theme, ThemeSpec};
-use secant_editor::theme::{SyntaxInk, Wash, washed_l};
+use secant_editor::theme::{SyntaxInk, Wash, ink_on, washed_l};
 
 fn themes() -> Vec<Theme> {
     let mut out = Vec::new();
@@ -29,7 +29,7 @@ fn every_role_reaches_its_contrast_on_every_surface() {
     for theme in themes() {
         for (name, bg) in [("surface", theme.surface), ("raised", theme.raised), ("sunken", theme.sunken)] {
             for ink in SyntaxInk::ALL {
-                let c = ink.resolve(&theme, bg.l);
+                let c = ink_on(&theme, ink, bg.l);
                 let lc = color::lc(c.l, bg.l).abs();
                 if lc < ink.guaranteed_lc() {
                     worst.push((lc, format!("{ink:?} on {name} L={:.3} (seed {:?}): Lc {lc:.1} < {:.1}", bg.l, theme.seed(), ink.guaranteed_lc())));
@@ -51,7 +51,7 @@ fn washes_keep_text_legible() {
             for wash in [Wash::Selection, Wash::CurrentLine, Wash::Match, Wash::CurrentMatch, Wash::Inserted, Wash::Deleted] {
                 let under = washed_l(&theme, wash, bg.l);
                 for ink in SyntaxInk::ALL {
-                    let c = ink.resolve(&theme, bg.l);
+                    let c = ink_on(&theme, ink, bg.l);
                     let lc = color::lc(c.l, under).abs();
                     let floor = ink.guaranteed_lc();
                     assert!(
@@ -73,7 +73,7 @@ fn hued_roles_are_told_apart_by_color() {
     let hued = [SyntaxInk::Keyword, SyntaxInk::Type, SyntaxInk::Function, SyntaxInk::String, SyntaxInk::Number, SyntaxInk::Constant];
     for theme in themes() {
         for ink in hued {
-            let c = ink.resolve(&theme, theme.surface.l);
+            let c = ink_on(&theme, ink, theme.surface.l);
             // On mid-lightness surfaces the ink sits near white or black,
             // where no color has much chroma: hold it to half of what the
             // gamut allows there.
@@ -112,7 +112,7 @@ fn markdown_inks_stay_legible_under_chips_selections_and_diff_washes() {
         let bg = theme.sunken.l;
         for (ink, wash) in [(SyntaxInk::Inserted, Wash::Inserted), (SyntaxInk::Deleted, Wash::Deleted), (SyntaxInk::Plain, Wash::Inserted)] {
             let under = bg + (washed_l(&theme, wash, bg) - bg) * 0.6;
-            let lc = color::lc(ink.resolve(&theme, bg).l, under).abs();
+            let lc = color::lc(ink_on(&theme, ink, bg).l, under).abs();
             assert!(lc >= ink.guaranteed_lc(), "{ink:?} over {wash:?} (seed {:?}): Lc {lc:.1}", theme.seed());
         }
     }

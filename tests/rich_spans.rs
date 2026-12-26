@@ -234,3 +234,26 @@ fn a_curly_line_waves_without_gaps_and_stops_at_its_end() {
         assert!(column(x).is_empty(), "nothing before the start");
     }
 }
+
+/// A curly line is one line: it is not thinner where its waves meet.
+#[test]
+fn a_curly_line_has_no_notches() {
+    let mut gpu = secant::gpu::Headless::new().expect("a GPU is available");
+    for (size, scale) in [(16.0f32, 3.0f32), (13.0, 2.0), (40.0, 2.0), (17.0, 1.5)] {
+        let mut ui = Ui::new(theme(), move |_| {
+            let line = Span::new(0..40).underline_style(Paint::white(1.0), secant::text::LineStyle::Curly);
+            stack().fill_width().fill_height().fill(Paint::rgb8(0, 0, 0)).child(rich_text(" ".repeat(40), vec![line]).font(Font::Mono).font_size(size).offset(10.0, 10.0))
+        });
+        ui.frame(200.0, 80.0, DT);
+        let image = gpu.render(ui.scene(), 200.0, 80.0, scale).unwrap();
+        let column = |x: u32| (0..image.height).map(|y| image.pixel(x, y)[0] as f32 / 255.0).sum::<f32>();
+        // It crosses its middle going up where two waves meet and going
+        // down half way between: both are as thick.
+        let wave = 6.0 * (ui.scene().texts().next().unwrap().shaped.decorations[0].underline[1] * 64.0).round() / 64.0;
+        let thinnest = |x: f32| ((x * scale) as i32 - 2..=(x * scale) as i32 + 1).map(|x| column(x as u32)).fold(f32::INFINITY, f32::min);
+        for k in 1..4 {
+            let (up, down) = (thinnest(10.0 + k as f32 * wave), thinnest(10.0 + (k as f32 + 0.5) * wave));
+            assert!(up > 0.88 * down, "{size} at {scale}x, wave {k}: {up} where two meet, {down} between");
+        }
+    }
+}

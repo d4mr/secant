@@ -4,7 +4,7 @@ Any box can scroll. A long one builds only the rows you can see.
 
 ## Scroll a box
 
-`.scroll()` makes a column scroll up and down, or a row sideways. It needs a size to scroll inside, such as `.height(..)` or `.grow()`. The offset is the runtime's to keep, so scrolling moves what's there and doesn't run the view.
+`.scroll()` makes a column scroll up and down, or a row sideways. It needs a size to scroll inside, such as `.height(..)` or `.grow()`. The offset is the runtime's to keep, so scrolling moves what's there and doesn't run the view. A wheel, a trackpad and a [finger](crate::guide::touch) each scroll it the way they do on their own system.
 
 ## A hundred thousand rows
 

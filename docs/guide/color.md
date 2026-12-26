@@ -62,6 +62,8 @@ The words on the button and the words on the card are both `Ink::Primary`. They 
 
 Contrast is measured with an approximation of [APCA](https://git.apcacontrast.com/), which works on how light a color looks. Primary, quiet and accent ink reach 60 on that scale on every surface of every theme. Secant's tests go through more than 17,000 themes to hold it to that. [`Theme::audit`](crate::theme::Theme::audit) runs the same check on one of yours.
 
+Code has inks of its own, told apart by hue: `.ink(Syntax::Keyword)`, `Syntax::String`, `Syntax::Comment` and the rest of [`Syntax`](crate::theme::Syntax). They are solved the same way, and the same check covers them..
+
 A seed asks for a share of the color available at its lightness, never for an amount. So no theme can go neon.
 
 ## Your own colors

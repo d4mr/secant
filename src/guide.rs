@@ -21,6 +21,8 @@ pub mod paint {}
 pub mod motion {}
 #[doc = include_str!("../docs/guide/input.md")]
 pub mod input {}
+#[doc = include_str!("../docs/guide/touch.md")]
+pub mod touch {}
 #[doc = include_str!("../docs/guide/lists.md")]
 pub mod lists {}
 #[doc = include_str!("../docs/guide/drag.md")]
@@ -33,6 +35,8 @@ pub mod tasks {}
 pub mod hosting {}
 #[doc = include_str!("../docs/guide/rebuilds.md")]
 pub mod rebuilds {}
+#[doc = include_str!("../docs/guide/hot-reload.md")]
+pub mod hot_reload {}
 #[doc = include_str!("../docs/guide/testing.md")]
 pub mod testing {}
 #[doc = include_str!("../docs/guide/accessibility.md")]

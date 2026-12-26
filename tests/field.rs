@@ -469,6 +469,39 @@ fn a_long_line_scrolls_to_keep_the_caret_in_view() {
 }
 
 #[test]
+fn a_long_line_shows_its_start_while_nobody_types_in_it() {
+    let mut ui = focused();
+    type_text(&mut ui, &"wide words ".repeat(20));
+    ui.frame(W, H, DT);
+    let scroll = node(&ui, "Address")["text_scroll"].clone();
+    click(&mut ui, "nowhere");
+    ui.frame(W, H, DT);
+    assert!(node(&ui, "Address").get("text_scroll").is_none(), "left: at the start");
+    assert!(ui.focus_path("root/#0"));
+    ui.frame(W, H, DT);
+    assert_eq!(node(&ui, "Address")["text_scroll"], scroll, "back at the caret");
+}
+
+#[test]
+fn a_long_line_fades_at_its_end_while_nobody_types_in_it() {
+    let mut ui = Ui::new(theme(), |cx| {
+        let value = cx.state("v", || "wide words ".repeat(20));
+        let empty = cx.state("empty", String::new);
+        column().width(200.0)
+            .child(field(value).label("Address").fill_width().fade_end(24.0))
+            .child(field(empty).label("Hint").placeholder("short").placeholder_ink(Paint::rgb8(255, 0, 0)).fill_width().fade_end(24.0))
+    });
+    ui.frame(W, H, DT);
+    let fade = |ui: &Ui, says: &str| ui.scene().texts().find(|t| t.shaped.shown.starts_with(says)).unwrap().fade;
+    assert_eq!(fade(&ui, "wide"), Some([176.0, 200.0]));
+    assert_eq!(fade(&ui, "short"), None, "it fits");
+    assert_eq!(ui.scene().texts().find(|t| t.shaped.shown == "short").unwrap().color, [1.0, 0.0, 0.0, 1.0]);
+    click(&mut ui, "Address");
+    ui.frame(W, H, DT);
+    assert_eq!(fade(&ui, "wide"), None, "the caret is there");
+}
+
+#[test]
 fn a_multiline_field_breaks_lines_and_grows() {
     let mut ui = ui();
     click(&mut ui, "Notes");

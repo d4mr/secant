@@ -17,6 +17,10 @@
 
 use crate::color::{self, Oklch, Seed};
 
+mod syntax;
+
+pub use syntax::Syntax;
+
 /// Light or dark.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Appearance {
@@ -65,6 +69,8 @@ pub enum Ink {
     /// around the focused element so it stays visible on every surface,
     /// accent buttons included.
     Focus,
+    /// Code and editor marks, told apart by hue.
+    Syntax(Syntax),
 }
 
 impl Ink {
@@ -75,6 +81,7 @@ impl Ink {
             Ink::Quiet | Ink::Accent => color::LC_TEXT,
             Ink::Faint => color::LC_QUIET,
             Ink::Focus => color::LC_QUIET + 5.0,
+            Ink::Syntax(syntax) => syntax.target_lc(),
         }
     }
 
@@ -83,7 +90,20 @@ impl Ink {
         match self {
             Ink::Faint => color::LC_QUIET,
             Ink::Focus => color::LC_UI + 10.0,
+            Ink::Syntax(syntax) => syntax.guaranteed_lc(),
             _ => color::LC_TEXT,
+        }
+    }
+
+    /// A number of its own, for keeping solved inks by.
+    fn code(self) -> u32 {
+        match self {
+            Ink::Primary => 0,
+            Ink::Quiet => 1,
+            Ink::Faint => 2,
+            Ink::Accent => 3,
+            Ink::Focus => 4,
+            Ink::Syntax(syntax) => 5 + syntax as u32,
         }
     }
 }
@@ -200,6 +220,18 @@ impl Under {
 impl From<Tok> for Paint {
     fn from(tok: Tok) -> Self {
         Paint::Tok(tok)
+    }
+}
+
+impl From<Syntax> for Ink {
+    fn from(syntax: Syntax) -> Self {
+        Ink::Syntax(syntax)
+    }
+}
+
+impl From<Syntax> for Paint {
+    fn from(syntax: Syntax) -> Self {
+        Paint::Ink(Ink::Syntax(syntax))
     }
 }
 
@@ -398,9 +430,14 @@ impl Theme {
 
     /// Resolve an ink role against a background of lightness `bg_l`.
     pub fn ink(&self, ink: Ink, bg_l: f32) -> Resolved {
-        let (l, _) = color::ink_l_for(bg_l, ink.target_lc());
+        self.ink_at(ink, color::ink_l_for(bg_l, ink.target_lc()).0)
+    }
+
+    /// An ink role at the lightness it was solved to.
+    fn ink_at(&self, ink: Ink, l: f32) -> Resolved {
         let h_deg = self.seed.h_deg;
         let c = match ink {
+            Ink::Syntax(syntax) => return Resolved::of(syntax.color(l, h_deg, self.surface.c), 1.0),
             Ink::Accent | Ink::Focus => (1.6 * self.surface.c).max(0.10),
             _ => INK_TINT_C,
         }
@@ -413,7 +450,7 @@ impl Theme {
     /// With `lo == hi` this is [`Theme::ink`].
     pub fn ink_over(&self, ink: Ink, lo: f32, hi: f32) -> Resolved {
         let key = (ink, [lo, hi, self.seed.h_deg, self.surface.c].map(f32::to_bits));
-        let mix = key.1.iter().fold(ink as u32, |mix, bits| (mix ^ bits).wrapping_mul(0x9E37_79B1).rotate_left(13));
+        let mix = key.1.iter().fold(ink.code(), |mix, bits| (mix ^ bits).wrapping_mul(0x9E37_79B1).rotate_left(13));
         let at = mix as usize % SOLVED_INKS;
         SOLVED.with_borrow_mut(|solved| {
             if let Some((held, resolved)) = solved.get(at).copied().flatten()
@@ -429,14 +466,7 @@ impl Theme {
     }
 
     fn solve_ink(&self, ink: Ink, lo: f32, hi: f32) -> Resolved {
-        let (l, _) = color::ink_l_for_range(lo, hi, ink.target_lc());
-        let h_deg = self.seed.h_deg;
-        let c = match ink {
-            Ink::Accent | Ink::Focus => (1.6 * self.surface.c).max(0.10),
-            _ => INK_TINT_C,
-        }
-        .min(0.9 * color::gamut_max_chroma(l, h_deg));
-        Resolved::of(Oklch { l, c, h_deg }, 1.0)
+        self.ink_at(ink, color::ink_l_for_range(lo, hi, ink.target_lc()).0)
     }
 
     /// Resolve any paint. `bg_l` is the lightness of what is behind it.
@@ -482,15 +512,17 @@ impl Theme {
     }
 
     /// Every ink role on every solid surface role, with the contrast it
-    /// reaches. This is what the manifold sweep asserts on; apps can run it
-    /// on a user's custom theme before accepting it.
+    /// reaches; the syntax roles on every surface but the accent, where no
+    /// code is set. This is what the manifold sweep asserts on; apps can run
+    /// it on a user's custom theme before accepting it.
     pub fn audit(&self) -> Vec<AuditRow> {
         let surfaces = [Tok::Surface, Tok::Raised, Tok::Sunken, Tok::Accent];
         let inks = [Ink::Primary, Ink::Quiet, Ink::Faint, Ink::Accent, Ink::Focus];
         let mut rows = Vec::new();
         for surface in surfaces {
             let bg = self.tok(surface).color;
-            for ink in inks {
+            let syntax = Syntax::ALL.into_iter().filter(|_| surface != Tok::Accent).map(Ink::Syntax);
+            for ink in inks.into_iter().chain(syntax) {
                 let resolved = self.ink(ink, bg.l).color;
                 rows.push(AuditRow {
                     surface,
@@ -528,7 +560,7 @@ mod tests {
     /// A kept ink is the ink solved for this theme and this ground.
     #[test]
     fn a_kept_ink_is_the_one_solved() {
-        let inks = [Ink::Primary, Ink::Quiet, Ink::Faint, Ink::Accent, Ink::Focus];
+        let inks = [Ink::Primary, Ink::Quiet, Ink::Faint, Ink::Accent, Ink::Focus, Ink::Syntax(Syntax::String), Ink::Syntax(Syntax::Error)];
         for round in 0..2 {
             for n in 0..400 {
                 let part = |by: usize| (n * by % 101) as f32 / 101.0;

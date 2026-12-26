@@ -4,10 +4,17 @@ version = "0.0.1"
 edition = "2024"
 description = "Opinionated materials, elevation, finishes and components for Secant, built only on Secant's public API."
 license = "MIT"
-publish = false
+rust-version = "1.95"
+repository = "https://github.com/d4mr/secant"
+homepage = "https://tangent.place/secant/"
+keywords = ["gui", "ui", "components", "secant"]
+categories = ["gui"]
+
+[package.metadata.docs.rs]
+targets = ["aarch64-apple-darwin"]
 
 [dependencies]
-secant = { path = ".." }
+secant = { version = "0.0.1", path = ".." }
 
 [dev-dependencies]
 png = "0.18"

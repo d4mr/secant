@@ -11,6 +11,7 @@
 use std::rc::Rc;
 
 use crate::input::Modifiers;
+use crate::scene::{Affine, Clip};
 use crate::store::Act;
 
 /// A pointer button.
@@ -46,7 +47,9 @@ pub enum TextInput {
     Commit(String),
     /// An input method's in-progress text, to show (underlined) at the
     /// caret until it is committed or cancelled (an empty `text`).
-    /// `selection` is a byte range within `text`.
+    /// `selection` is a byte range within `text`. A press, or focus going
+    /// elsewhere, ends it with a [`Commit`](TextInput::Commit) of the text as
+    /// it stands.
     Compose { text: String, selection: Option<(usize, usize)> },
 }
 
@@ -117,10 +120,20 @@ pub(crate) struct PointerSpec {
     pub text_rect: Option<[f32; 4]>,
     pub scroll: Option<ScrollHandler>,
     pub dismiss: Option<PlainHandler>,
+    pub gestures: Vec<crate::gesture::Gesture>,
 }
 
 impl PointerSpec {
     pub fn handles(&self) -> bool {
+        self.handles_presses()
+            || self.scroll.is_some()
+            // An edge pan takes its strip of the surface, not the element.
+            || self.gestures.iter().any(|g| !matches!(g.kind, crate::gesture::Kind::Edge(..)))
+    }
+
+    /// Whether it wants a finger from the moment it comes down, whatever the
+    /// finger then does: not only what a movement or a rest makes sure.
+    pub fn handles_presses(&self) -> bool {
         self.down.is_some()
             || self.up.is_some()
             || self.click.is_some()
@@ -130,17 +143,35 @@ impl PointerSpec {
             || self.capture
             || self.drag.is_some()
             || !self.drops.is_empty()
-            || self.scroll.is_some()
             || self.text.is_some()
     }
 }
 
 /// An element's box as the host should see it this frame: where `.report`
 /// named it, in surface coordinates (the bounds of its transformed box).
+///
+/// A host that puts a view of its own there does as the element does: gives
+/// it the size of `layout`, and moves, scales and turns it with `transform`.
+/// A page in an element that `.scale(..)` shrinks is then drawn smaller; at
+/// the size of `rect` it would be laid out again on every frame.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Report {
     pub name: String,
+    /// The bounds of the box as it shows.
     pub rect: [f32; 4],
+    /// Its box before any transform: its own and those around it.
+    pub layout: [f32; 4],
+    /// From where `layout` is to the surface. The identity for an element
+    /// that nothing scales, turns or translates.
+    pub transform: Affine,
+    /// What cuts it, when that is not all of it: the clip of a scroll area
+    /// or a rounded card around it.
+    pub clip: Option<Clip>,
+    /// Its corner radii this frame, before the transform, as
+    /// [`El::radii`](crate::El::radii) orders them.
+    pub radii: [f32; 4],
+    /// Its corners are [squircles](crate::El::squircle).
+    pub squircle: bool,
     /// Whether any of it is visible through its clips.
     pub visible: bool,
 }

@@ -10,7 +10,7 @@ use crate::drag::{DragSpec, DropSpec, SortSpec};
 use std::any::{Any, TypeId};
 use crate::paint::{Backdrop, Border, BorderPlace, CornerShape, Fill, Fit, Shadow, Transform};
 use crate::store::{Act, Cx, State};
-use crate::text::TextStyle;
+use crate::text::{Cut, TextStyle};
 use crate::theme::{Ink, Paint, Theme, Under};
 
 /// A stable identity among siblings: what `.key(..)` and `each(..)` take.
@@ -79,6 +79,10 @@ pub(crate) struct Layout {
     /// out of the flow.
     pub inset: [Option<f32>; 4],
     pub z: i32,
+    /// Laid out from the right, or not whatever it is in.
+    pub mirrored: Option<bool>,
+    /// Turned around where the layout is mirrored.
+    pub turns: bool,
 }
 
 
@@ -168,6 +172,23 @@ pub enum Role {
     Toolbar,
     /// A landmark for searching: the region around a search field.
     Search,
+    /// A title of what follows ([`El::heading`] says how deep): a screen
+    /// reader's user moves from one to the next.
+    Heading,
+    /// A value moved between two ends: a volume, a position in a film.
+    /// Give it [`El::range`] and [`El::on_adjust`].
+    Slider,
+}
+
+/// How to change an adjustable element's value ([`El::on_adjust`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Adjust {
+    /// A step up: a swipe up in VoiceOver, the Right or Up arrow key.
+    Increment,
+    /// A step down.
+    Decrement,
+    /// To this value, inside the element's range.
+    To(f64),
 }
 
 impl Role {
@@ -200,11 +221,14 @@ impl Role {
             Role::Navigation => "navigation",
             Role::Toolbar => "toolbar",
             Role::Search => "search",
+            Role::Heading => "heading",
+            Role::Slider => "slider",
         }
     }
 }
 
 pub(crate) type PressHandler = Rc<dyn Fn(&mut Act)>;
+pub(crate) type AdjustHandler = Rc<dyn Fn(&mut Act, Adjust)>;
 pub(crate) type HoverHandler = Rc<dyn Fn(&mut Act, bool)>;
 pub(crate) type KeyHandler = Rc<dyn Fn(&mut Act, KeyPress) -> Handled>;
 pub(crate) type Restyle = Rc<dyn Fn(El) -> El>;
@@ -299,11 +323,13 @@ pub(crate) struct FieldSpec {
     /// The `State<String>` holding the value.
     pub value: u64,
     pub placeholder: String,
+    pub placeholder_ink: Paint,
     pub multiline: bool,
     pub style: TextStyle,
     pub on_submit: Option<PressHandler>,
     /// Told the whole new text after every edit that changes it.
     pub on_edit: Option<Rc<dyn Fn(&mut Act, &str)>>,
+    pub spans: Option<crate::field::spans::SpansOf>,
     pub options: FieldOptions,
 }
 
@@ -319,11 +345,15 @@ pub(crate) struct FieldOptions {
     /// Multiline height bounds in lines: at least `.0`, at most `.1` (0 for
     /// no limit).
     pub lines: (u32, u32),
+    /// `None`: a multiline field does.
+    pub spell_check: Option<bool>,
+    /// What a software keyboard is told.
+    pub traits: crate::device::TextTraits,
 }
 
 impl Default for FieldOptions {
     fn default() -> Self {
-        FieldOptions { secure: false, read_only: false, select_on_focus: false, lines: (1, 0) }
+        FieldOptions { secure: false, read_only: false, select_on_focus: false, lines: (1, 0), spell_check: None, traits: Default::default() }
     }
 }
 
@@ -392,6 +422,10 @@ pub struct El {
     pub(crate) on_hover: Option<HoverHandler>,
     pub(crate) pointer: crate::pointer::PointerSpec,
     pub(crate) spring: Option<Spring>,
+    /// The spring of what does not move, where it has one of its own.
+    pub(crate) paint_spring: Option<Spring>,
+    /// What live values and fingers do to it.
+    pub(crate) bound: Option<Box<crate::live::Bound>>,
     /// The spring moves only the look; the box lands where layout puts it.
     pub(crate) look_only: bool,
     pub(crate) cycle: Option<(crate::motion::Cycle, f64)>,
@@ -477,6 +511,8 @@ fn new(dir: Dir) -> El {
         on_hover: None,
         pointer: crate::pointer::PointerSpec::default(),
         spring: None,
+        paint_spring: None,
+        bound: None,
         look_only: false,
         cycle: None,
         layer: None,
@@ -626,10 +662,12 @@ pub fn field(value: State<String>) -> El {
     el.field = Some(FieldSpec {
         value: value.id,
         placeholder: String::new(),
+        placeholder_ink: Paint::Ink(Ink::Faint),
         multiline: false,
         style: TextStyle::default(),
         on_submit: None,
         on_edit: None,
+        spans: None,
         options: FieldOptions::default(),
     });
     el.focusable = true;
@@ -759,6 +797,30 @@ impl El {
         self
     }
 
+    /// Lay this element and what is in it out from the right (`true`) or
+    /// from the left (`false`), whatever the app does. Without it, an app
+    /// whose language reads from right to left is mirrored as a whole
+    /// ([`Preferences::right_to_left`](crate::Preferences::right_to_left)): rows and
+    /// grids start at the right, `Align::Start` and `TextAlign::Start` are
+    /// the right edge. What is about places on a surface stays as it is in
+    /// every language: the four sides of `padding_sides`, margins and
+    /// insets, and rows that scroll or are sorted sideways.
+    ///
+    /// `.mirrored(false)` is for what does not turn around with the
+    /// language: a player's controls, a number pad, a chart.
+    pub fn mirrored(mut self, on: bool) -> Self {
+        self.layout.mirrored = Some(on);
+        self
+    }
+
+    /// Turn this around, left for right, where the layout is
+    /// [mirrored](El::mirrored): an icon that points along the way one
+    /// reads (back, forward, send, undo, a list with bullets).
+    pub fn turns(mut self) -> Self {
+        self.layout.turns = true;
+        self
+    }
+
     /// Width over height. With one side known (a size, a fill, a stretch)
     /// the other follows.
     pub fn aspect(mut self, ratio: f32) -> Self {
@@ -854,7 +916,8 @@ impl El {
     }
 
     /// Paint (and hit) order among siblings: higher draws above. Siblings
-    /// with equal `z` keep their written order. Layout order is unchanged.
+    /// with equal `z` keep their written order. Layout and reading order stay as
+    /// written.
     pub fn z(mut self, z: i32) -> Self {
         self.layout.z = z;
         self
@@ -1256,11 +1319,134 @@ impl El {
         self
     }
 
+    /// A heading, 1 for the title of the whole surface, 2 for its parts,
+    /// and so on (at least 1).
+    pub fn heading(mut self, level: u8) -> Self {
+        self.role = Some(Role::Heading);
+        self.a11y.get_or_insert_default().level = Some(level.max(1));
+        self
+    }
+
+    /// The value can be changed a step at a time: by a swipe up or down in
+    /// VoiceOver, and by the arrow keys while this has focus (those an
+    /// `on_key` or a shortcut does not take). Without a role this is a
+    /// [`Role::Slider`]. Say what it is now with [`El::range`] or
+    /// [`El::value`].
+    ///
+    /// ```
+    /// # use secant::prelude::*;
+    /// # fn volume(cx: &mut Cx) -> El {
+    /// let level = cx.state("level", || 0.5f64);
+    /// let now = level.get(cx);
+    /// el().size(120.0, 20.0).label("Volume").focusable()
+    ///     .range(now, 0.0, 1.0).value(format!("{:.0}%", now * 100.0))
+    ///     .on_adjust(move |act, adjust| {
+    ///         level.set(act, match adjust {
+    ///             Adjust::Increment => (now + 0.1).min(1.0),
+    ///             Adjust::Decrement => (now - 0.1).max(0.0),
+    ///             Adjust::To(value) => value,
+    ///         })
+    ///     })
+    /// # }
+    /// ```
+    pub fn on_adjust(mut self, handler: impl Fn(&mut Act, Adjust) + 'static) -> Self {
+        self.a11y.get_or_insert_default().adjust = Some(Rc::new(handler));
+        self
+    }
+
+    /// Something else this can do, by name, for assistive technology: what
+    /// a swipe, a hover button or a menu offers to those who can use them
+    /// ("Close tab"). VoiceOver lists the actions of the element it is on.
+    /// Several calls add several, in order.
+    pub fn action(mut self, name: impl Into<String>, handler: impl Fn(&mut Act) + 'static) -> Self {
+        self.a11y.get_or_insert_default().actions.push((name.into(), Rc::new(handler)));
+        self
+    }
+
     /// Where the caret is in the text given with [`El::value`], as a byte
     /// offset (clamped to it), for [`Role::Terminal`]: assistive technology
     /// follows it.
-    pub fn a11y_caret(mut self, byte: usize) -> Self {
-        self.a11y.get_or_insert_default().caret = Some(byte);
+    pub fn a11y_caret(self, byte: usize) -> Self {
+        self.a11y_selection(byte, byte)
+    }
+
+    /// What is selected of the text given with [`El::value`], from the byte
+    /// it was started at to the one the caret is at.
+    pub fn a11y_selection(mut self, anchor: usize, focus: usize) -> Self {
+        self.a11y.get_or_insert_default().selection = Some((anchor, focus));
+        self
+    }
+
+    /// Where the characters of the text given with [`El::value`] stand, for
+    /// text the app draws itself: a [`Role::Terminal`], or a
+    /// [`Role::TextField`] that takes typing through [`El::on_text`]. A
+    /// reader's cursor is drawn there, and what is inside the element is not
+    /// read a second time.
+    pub fn a11y_cells(mut self, cells: crate::a11y::TextCells) -> Self {
+        self.a11y.get_or_insert_default().cells = Some(cells);
+        self
+    }
+
+    /// A name for tests that find elements on the glass (XCUITest's
+    /// `accessibilityIdentifier`, a desktop tree's author id). Nobody hears
+    /// it, so it can stay the same when the words change.
+    pub fn identifier(mut self, id: impl Into<String>) -> Self {
+        self.a11y.get_or_insert_default().identifier = Some(id.into());
+        self
+    }
+
+    /// What else someone may call this when they speak to it with Voice
+    /// Control, the likeliest first: a button labelled "Reload page" answers
+    /// to `["Reload", "Refresh"]`. The label counts without being repeated.
+    pub fn spoken_as(mut self, names: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.a11y.get_or_insert_default().spoken = names.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// The language of this element's own words, as a BCP 47 tag (`"ja"`,
+    /// `"pt-BR"`), when it is not the app's: a page's title, a name. A
+    /// screen reader takes the voice for it, and shaping the forms of the
+    /// characters (a Japanese 直 is not the Chinese one).
+    pub fn lang(mut self, tag: impl Into<Rc<str>>) -> Self {
+        let tag = tag.into();
+        if let Some(text) = &mut self.text {
+            text.style.lang = parley::Language::parse(&tag).ok();
+        }
+        self.a11y.get_or_insert_default().lang = Some(tag);
+        self
+    }
+
+    /// One of the things a screen reader's user can go through by turning
+    /// the rotor to `name` ("Tabs", "Results"), wherever they are on the
+    /// screen. Headings and links have rotors of their own already.
+    pub fn rotor(mut self, name: impl Into<Rc<str>>) -> Self {
+        self.a11y.get_or_insert_default().rotors.push(name.into());
+        self
+    }
+
+    /// This is a screen of its own inside the surface, called `name`: when
+    /// it comes, or is called something else, a screen reader starts at its
+    /// first element, and where it was when it comes back to one. A modal is
+    /// one without this.
+    pub fn screen(mut self, name: impl Into<String>) -> Self {
+        self.a11y.get_or_insert_default().screen = Some(name.into());
+        self
+    }
+
+    /// What VoiceOver's magic tap (two fingers, twice, anywhere) does: the
+    /// one thing the screen is for, as playing and pausing. The topmost
+    /// element with one answers.
+    pub fn on_magic_tap(mut self, handler: impl Fn(&mut Act) + 'static) -> Self {
+        self.a11y.get_or_insert_default().magic_tap = Some(Rc::new(handler));
+        self
+    }
+
+    /// For a bar whose text does not grow with the person's text size: at
+    /// the largest sizes, a finger that rests on a control in here sees its
+    /// name large in the middle of the screen, and lifting presses it
+    /// (iOS's large content viewer).
+    pub fn large_content(mut self) -> Self {
+        self.a11y.get_or_insert_default().large = true;
         self
     }
 
@@ -1624,6 +1810,115 @@ impl El {
         self
     }
 
+    /// Colors, opacity, borders, shadows and the rest of how it looks go by
+    /// this spring, while [`animate`](El::animate)'s still moves, sizes,
+    /// scales and turns it: a card that glides over and fades in faster.
+    pub fn animate_paint(mut self, spring: Spring) -> Self {
+        self.paint_spring = Some(spring);
+        self.spring.get_or_insert(spring);
+        self
+    }
+
+    pub(crate) fn bound(&mut self) -> &mut crate::live::Bound {
+        self.bound.get_or_insert_default()
+    }
+
+    /// Let a [`Live`](crate::Live) value, or a number derived from some,
+    /// move this part of the element. It is read as each frame is painted,
+    /// on top of what `.translate(..)`, `.opacity(..)` and `.animate(..)`
+    /// give: no spring trails behind it, and no view runs for it.
+    ///
+    /// ```
+    /// # use secant::prelude::*;
+    /// fn drawer(cx: &mut Cx) -> El {
+    ///     let x = cx.live("x", -280.0);
+    ///     column().width(280.0).fill_height().fill(Tok::Raised)
+    ///         .bind(Prop::X, x)
+    ///         .bind(Prop::Radius, x.map([0.0, -40.0], [0.0, 24.0]))
+    /// }
+    /// ```
+    pub fn bind(mut self, prop: crate::live::Prop, to: impl Into<crate::live::Driver>) -> Self {
+        self.bound().binds.push(crate::live::Bind::Number(prop, to.into()));
+        self
+    }
+
+    /// Fill it with a color between `from` (at 0) and `to` (at 1), mixed in
+    /// Oklab as `along` moves. In place of a plain `.fill(..)`; a gradient
+    /// keeps its own colors.
+    pub fn bind_fill(mut self, along: impl Into<crate::live::Driver>, from: impl Into<Paint>, to: impl Into<Paint>) -> Self {
+        let ends = [from.into(), to.into()];
+        if self.look.fill.is_clear() {
+            self.look.fill = Fill::Paint(ends[0]);
+        }
+        self.bound().binds.push(crate::live::Bind::Fill(along.into(), ends));
+        self
+    }
+
+    /// Text or an icon in an ink between `from` (at 0) and `to` (at 1).
+    pub fn bind_ink(mut self, along: impl Into<crate::live::Driver>, from: impl Into<Paint>, to: impl Into<Paint>) -> Self {
+        self.bound().binds.push(crate::live::Bind::Ink(along.into(), [from.into(), to.into()]));
+        self
+    }
+
+    /// The place a shared element comes from: while a
+    /// [`hero_to`](El::hero_to) with the same id is on its way, that one is
+    /// drawn, and this one's place is kept empty.
+    pub fn hero(mut self, id: impl Into<Id>) -> Self {
+        self.bound().hero = Some(crate::live::Hero { id: id.into().0.into(), along: None });
+        self
+    }
+
+    /// A shared element that is `along` the way (0 to 1) from the
+    /// [`hero`](El::hero) with the same id to its own place. It is drawn in
+    /// the box between the two, with the corners and plain fill between
+    /// theirs, and what is inside it scales with its width. Drive it with a
+    /// finger, let go anywhere, turn around at any time: it is wherever the
+    /// number says. At 0 only the source shows and takes touches. Without a
+    /// source on screen it fades in place.
+    ///
+    /// ```
+    /// # use secant::prelude::*;
+    /// fn detail(cx: &mut Cx, open: Live) -> El {
+    ///     stack().fill_width().fill_height()
+    ///         .gesture(Gesture::drag(open, PanAxis::Vertical).over(-300.0).snap([0.0, 1.0]))
+    ///         .child(el().fill_width().height(300.0).fill(Tok::Accent).hero_to("cover", open))
+    /// }
+    /// ```
+    pub fn hero_to(mut self, id: impl Into<Id>, along: impl Into<crate::live::Driver>) -> Self {
+        self.bound().hero = Some(crate::live::Hero { id: id.into().0.into(), along: Some(along.into()) });
+        self
+    }
+
+    /// Answer a [`Gesture`](crate::Gesture) of the fingers on this element.
+    /// Call it once for each. They work with fingers
+    /// ([`Input::Touch`](crate::Input::Touch)); a mouse presses, drags and
+    /// scrolls as it does without them.
+    pub fn gesture(mut self, gesture: crate::gesture::Gesture) -> Self {
+        self.pointer.gestures.push(gesture);
+        self
+    }
+
+    /// Where a finger's throw may leave this scroll area: page by page, at
+    /// its children, at places you name.
+    pub fn scroll_snap(mut self, snap: crate::gesture::Snap) -> Self {
+        self.bound().snap = Some(snap);
+        self
+    }
+
+    /// Slow down sooner after a throw, as carousels do
+    /// ([`DECELERATE_FAST`](crate::motion::DECELERATE_FAST)).
+    pub fn scroll_fast(mut self) -> Self {
+        self.bound().fast = true;
+        self
+    }
+
+    /// Whether a tap on the status bar may take this scroll area to its top
+    /// ([`Ui::scroll_to_top`](crate::Ui::scroll_to_top)). True unless said.
+    pub fn scrolls_to_top(mut self, may: bool) -> Self {
+        self.bound().keeps_place = !may;
+        self
+    }
+
     /// How the element looks the frame it first appears; its spring takes it
     /// from there to how it is styled. Restyles the look only (opacity,
     /// transform, fill, border, shadow), like `.hover(..)`. Implies
@@ -1835,12 +2130,24 @@ impl El {
         self
     }
 
-    /// Text only: stay on one line, and when the box is too narrow, let the
+    /// [`El::truncate`], but the ellipsis takes the place of the middle or
+    /// the start: `text(url).truncate_at(Cut::Middle)`. Text with spans is
+    /// cut at its end.
+    pub fn truncate_at(mut self, cut: Cut) -> Self {
+        if let Some(text) = &mut self.text {
+            text.style.truncate = true;
+            text.style.cut = cut;
+        }
+        self
+    }
+
+    /// Text and one-line fields: stay on one line, and when the box is too narrow, let the
     /// line run to the box's end and fade out over its last `width` points
     /// instead of ending in an ellipsis (a tab title in a sidebar). The fade
     /// is per pixel and drawn only when the text overflows. Left-to-right
     /// text: the fade is at the box's right edge. Part of the look, so a
-    /// state can change it and `.animate(..)` moves it.
+    /// state can change it and `.animate(..)` moves it. A field fades only
+    /// while it isn't focused.
     pub fn fade_end(self, width: f32) -> Self {
         self.fade_end_inset(width, 0.0)
     }
@@ -2082,6 +2389,15 @@ impl El {
         self
     }
 
+    /// Field only: the ink of the hint, where the faint one says too little.
+    pub fn placeholder_ink(mut self, ink: impl Into<Paint>) -> Self {
+        match &mut self.field {
+            Some(field) => field.placeholder_ink = ink.into(),
+            None => self.misuse.push("`.placeholder_ink(..)` only applies to a `field(..)`.".to_string()),
+        }
+        self
+    }
+
     /// Field only: several lines. Enter inserts a line break and the text
     /// wraps at the field's width.
     pub fn multiline(mut self) -> Self {
@@ -2146,6 +2462,46 @@ impl El {
         self
     }
 
+    /// Field only: paint parts of the text differently: a mention, a tag, a
+    /// search operator, a match. `spans` is given the text as shown and
+    /// asked again when it changes. A span's ink, background, underline and
+    /// strikethrough count; weight, italic and font would move the letters
+    /// and do not. A `.secure()` field has no spans.
+    ///
+    /// ```
+    /// # use secant::prelude::*;
+    /// fn note(cx: &mut Cx) -> El {
+    ///     let text = cx.state("note", String::new);
+    ///     field(text).label("Note").multiline().spans(|text| {
+    ///         text.match_indices('#')
+    ///             .map(|(at, _)| {
+    ///                 let end = text[at..].find(' ').map_or(text.len(), |n| at + n);
+    ///                 Span::new(at..end).ink(Ink::Accent)
+    ///             })
+    ///             .collect()
+    ///     })
+    /// }
+    /// ```
+    pub fn spans(mut self, spans: impl Fn(&str) -> Vec<crate::text::Span> + 'static) -> Self {
+        match &mut self.field {
+            Some(field) => field.spans = Some(Rc::new(spans)),
+            None => self.misuse.push("`.spans(..)` only applies to a `field(..)`; `rich_text(..)` takes its spans itself.".to_string()),
+        }
+        self
+    }
+
+    /// Field only: mark misspelled words, or not. A `.multiline()` field
+    /// does without being asked, once it has had focus, when the host gave
+    /// Secant a [`Speller`](crate::Speller); one that takes code or names
+    /// says `false`. [`Act::misspelling`] has the word a menu was opened on.
+    pub fn spell_check(mut self, check: bool) -> Self {
+        match &mut self.field {
+            Some(field) => field.options.spell_check = Some(check),
+            None => self.misuse.push("`.spell_check(..)` only applies to a `field(..)`.".to_string()),
+        }
+        self
+    }
+
     /// Field only: called when Enter is pressed in a single-line field.
     pub fn on_submit(mut self, handler: impl Fn(&mut Act) + 'static) -> Self {
         match &mut self.field {
@@ -2155,9 +2511,10 @@ impl El {
         self
     }
 
-    /// Field only: told the field's whole new text after every edit that
-    /// changes it (typing, deleting, pasting, undo), not when the app sets
-    /// the value. What a search runs its query from.
+    /// Field only: told the field's whole new text after every edit
+    /// (typing, deleting, pasting, undo), not when the app sets the value.
+    /// Typing what an autocomplete had filled in and selected is an edit
+    /// too. What a search runs its query from.
     pub fn on_edit(mut self, handler: impl Fn(&mut Act, &str) + 'static) -> Self {
         match &mut self.field {
             Some(field) => field.on_edit = Some(Rc::new(handler)),

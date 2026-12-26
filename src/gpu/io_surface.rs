@@ -65,8 +65,10 @@ fn import(device: &wgpu::Device, surface: &IOSurfaceRef) -> Result<wgpu::Texture
         MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(metal, width, height, false)
     };
     descriptor.setUsage(MTLTextureUsage::ShaderRead);
-    // What Metal asks of a texture on an IOSurface on macOS.
-    descriptor.setStorageMode(MTLStorageMode::Managed);
+    // What Metal asks of a texture on an IOSurface: managed on macOS,
+    // shared where there is one memory and no managed mode.
+    let storage = if cfg!(target_os = "macos") { MTLStorageMode::Managed } else { MTLStorageMode::Shared };
+    descriptor.setStorageMode(storage);
     let raw = {
         // Safety: the device is only read, for the call below.
         let hal = unsafe { device.as_hal::<Metal>() }.ok_or("IOSurface import needs a Metal device")?;

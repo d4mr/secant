@@ -210,15 +210,27 @@ fn coverage(d: f32, aa: f32) -> f32 {
     return clamp(0.5 - d * aa, 0.0, 1.0);
 }
 
+fn clip_shape(rect: vec4<f32>, radii: vec4<f32>, xf0: vec4<f32>, xf1: vec4<f32>, screen: vec2<f32>) -> f32 {
+    let cp = apply_xf(xf0, xf1.xy, screen);
+    let half = rect.zw * 0.5;
+    let d = sd_shape(cp - rect.xy - half, half, radii, (u32(xf1.z) & 2u) != 0u);
+    return clamp(0.5 - d * xf1.w, 0.0, 1.0);
+}
+
 fn clip_coverage(inst: Inst, screen: vec2<f32>) -> f32 {
     let flags = u32(inst.clip1.z);
     if ((flags & 1u) == 0u) {
         return 1.0;
     }
-    let cp = apply_xf(inst.clip0, inst.clip1.xy, screen);
-    let half = inst.clip_rect.zw * 0.5;
-    let d = sd_shape(cp - inst.clip_rect.xy - half, half, inst.clip_radii, (flags & 2u) != 0u);
-    return clamp(0.5 - d * inst.clip1.w, 0.0, 1.0);
+    var cov = clip_shape(inst.clip_rect, inst.clip_radii, inst.clip0, inst.clip1, screen);
+    // The clips around it, each before the one it is around.
+    var outer = flags >> 2u;
+    while (outer != 0u && cov > 0.0) {
+        let at = outer - 1u;
+        cov = min(cov, clip_shape(insts[at].clip_rect, insts[at].clip_radii, insts[at].clip0, insts[at].clip1, screen));
+        outer = u32(insts[at].clip1.z) >> 2u;
+    }
+    return cov;
 }
 
 // --- Color -----------------------------------------------------------------
@@ -742,8 +754,12 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
         case 4u: {
             let own = coverage(sd_shape(p, half, inst.radii, squircle), in.aa);
             // `p0.x` is `a` above: the darkening a fully dark grain pixel
-            // takes.
-            let a = grain_noise((local - inst.rect.xy) * in.aa) * inst.p0.x * own;
+            // takes. A phone's three pixels to the point are about half as
+            // large as a computer's two, and the eye mixes grain that fine
+            // into a flat colour. There a grain is two pixels wide, which is
+            // as large as on the computer.
+            let wide = max(1.0, round(view.scale) - 1.0);
+            let a = grain_noise((local - inst.rect.xy) * in.aa / wide) * inst.p0.x * own;
             out = vec4<f32>(0.0, 0.0, 0.0, a);
             dither = false;
         }
@@ -765,7 +781,8 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
             }
             if (inst.p1.z > 0.5) {
                 // A line running past its box fades out toward its end.
-                cov *= smoothstep(0.0, 1.0, clamp((inst.p1.y - local.x) / max(inst.p1.y - inst.p1.x, 0.001), 0.0, 1.0));
+                let way = select(1.0, -1.0, inst.p1.y < inst.p1.x);
+                cov *= smoothstep(0.0, 1.0, clamp(way * (inst.p1.y - local.x) / max(way * (inst.p1.y - inst.p1.x), 0.001), 0.0, 1.0));
             }
             out = inst.color * cov;
             dither = false;

@@ -1,0 +1,15 @@
+[package]
+name = "hot-app"
+version = "0.0.0"
+edition = "2024"
+
+# Not a member: a crate used by its path is watched all the same.
+[workspace]
+exclude = ["views"]
+
+[dependencies]
+secant = { path = "@SECANT@", default-features = false }
+hot-views = { path = "views" }
+
+[profile.dev]
+debug = false

@@ -281,3 +281,74 @@ fn a_huge_icon_still_draws() {
     let image = secant::gpu::snapshot(ui.scene(), 100.0, 100.0, 2.0).expect("a GPU is available");
     assert!(image.pixel(100, 100)[3] > 250, "drawn, from a smaller mask: {:?}", image.pixel(100, 100));
 }
+
+/// An icon that fills its view box covers the pixels a filled box in the
+/// same place does, so what is drawn as shapes meets what is drawn as boxes.
+#[test]
+fn icons_share_their_edges_with_boxes() {
+    let mut gpu = secant::gpu::Headless::new().expect("a GPU is available");
+    let whole = Icon::new([0.0, 0.0, 10.0, 10.0], vec![Path::rect(0.0, 0.0, 10.0, 10.0, 0.0).fill()]);
+    let mut off = Vec::new();
+    for scale in [1.0f32, 1.25, 1.5, 2.0, 3.0] {
+        for (at, size) in [(10.0f32, 9.0f32), (10.0, 7.5), (10.5, 9.0), (11.0, 9.0), (10.3, 8.4), (10.7, 5.0)] {
+            let shape = whole.clone();
+            let picture = |whole: Option<Icon>, gpu: &mut secant::gpu::Headless| {
+                let mut ui = Ui::new(theme(), move |_| {
+                    let shape = match &whole {
+                        Some(whole) => icon(whole).size(size, size).ink(Ink::Primary),
+                        None => el().size(size, size).fill(Ink::Primary),
+                    };
+                    stack().fill_width().fill_height().fill(Tok::Surface).child(shape.offset(at.floor(), at.floor()).translate(at.fract(), at.fract()))
+                });
+                ui.frame(40.0, 40.0, 1.0 / 60.0);
+                gpu.render(ui.scene(), 40.0, 40.0, scale).unwrap()
+            };
+            let (a, b) = (picture(Some(shape), &mut gpu), picture(None, &mut gpu));
+            let differ = a.rgba.chunks(4).zip(b.rgba.chunks(4)).filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > 8)).count();
+            if differ > 0 {
+                off.push(format!("{size} at {at}, {scale}x: {differ} pixels"));
+            }
+        }
+    }
+    assert!(off.is_empty(), "{}", off.join("\n"));
+}
+
+/// A frame of straight bars and drawn corners, as a terminal's box drawing
+/// is: each corner's ends carry on into the bars. Pictures of it, with
+/// `SECANT_PICTURES` set, at 1.5x and 3x.
+#[test]
+fn drawn_corners_meet_straight_bars() {
+    let mut gpu = secant::gpu::Headless::new().expect("a GPU is available");
+    // A 2-point line along two edges of a 9-point cell, turning.
+    let turn = |x: f32, y: f32| {
+        let (cx, cy) = (if x > 0.0 { 1.0 } else { 8.0 }, if y > 0.0 { 1.0 } else { 8.0 });
+        let line = Path::new().move_to(x, cy).quad_to(cx, cy, cx, y).stroke(2.0);
+        Icon::new([0.0, 0.0, 9.0, 9.0], vec![line])
+    };
+    let corners = [(0.0, 0.0, turn(9.0, 9.0)), (27.0, 0.0, turn(0.0, 9.0)), (0.0, 27.0, turn(9.0, 0.0)), (27.0, 27.0, turn(0.0, 0.0))];
+    for scale in [1.5f32, 3.0] {
+        let corners = corners.clone();
+        let mut ui = Ui::new(theme(), move |_| {
+            let frame = corners.iter().map(|(x, y, corner)| icon(corner).size(9.0, 9.0).offset(11.0 + x, 11.0 + y).ink(Ink::Primary));
+            let bar = |x: f32, y: f32, w: f32, h: f32| el().size(w, h).fill(Ink::Primary).offset(11.0 + x, 11.0 + y);
+            stack().fill_width().fill_height().fill(Tok::Surface).children(frame).children([
+                bar(9.0, 0.0, 18.0, 2.0),
+                bar(9.0, 34.0, 18.0, 2.0),
+                bar(0.0, 9.0, 2.0, 18.0),
+                bar(34.0, 9.0, 2.0, 18.0),
+            ])
+        });
+        ui.frame(58.0, 58.0, 1.0 / 60.0);
+        let image = gpu.render(ui.scene(), 58.0, 58.0, scale).unwrap();
+        if let Some(out) = std::env::var_os("SECANT_PICTURES") {
+            image.write_png(&std::path::Path::new(&out).join(format!("corners_{scale}x.png"))).unwrap();
+        }
+        // Along the top bar's rows, from the corner into the bar, nothing
+        // changes: the seam cannot be found.
+        let px = |x: u32, y: u32| image.pixel(x, y);
+        let (left, seam) = (px(0, 0), (20.0 * scale).round() as u32);
+        let rows = |x: u32| (0..(24.0 * scale) as u32).filter(|&y| px(x, y)[0].abs_diff(left[0]) > 40).collect::<Vec<_>>();
+        assert!(!rows(seam + 2).is_empty());
+        assert_eq!(rows(seam - 1), rows(seam + 1), "{scale}x");
+    }
+}

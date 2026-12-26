@@ -6,11 +6,11 @@
 //! edges moved, only what is near those edges: its middle is as it was, and
 //! a window-sized one would take the whole frame with it), and less what an
 //! unchanged opaque box painted after it hides; a change a
-//! backdrop can see takes in the whole backdrop; anything the target does
-//! not fully determine (a host texture, whose pixels change without the
-//! scene changing) asks for the whole frame.
+//! backdrop can see takes in the whole backdrop; a host texture, whose
+//! pixels change without the scene changing, always counts, with its own
+//! bounds.
 
-use crate::scene::{Affine, GradientRef, Prim, Quad, Scene, Span, corner_reach};
+use crate::scene::{Affine, Clip, GradientRef, Prim, Quad, Scene, Span, corner_reach};
 use crate::ui::prim_bounds;
 
 /// What to draw again.
@@ -43,9 +43,6 @@ const LOOK_AHEAD: usize = 12;
 
 /// What differs between `old` and `new`.
 pub fn damage(old: &Scene, new: &Scene) -> Damage {
-    if new.prims.iter().any(|p| matches!(p, Prim::Texture(_))) || old.prims.iter().any(|p| matches!(p, Prim::Texture(_))) {
-        return Damage::All;
-    }
     let (a, b) = (&old.prims, &new.prims);
     // The primitives both share at the front and at the back; what lies
     // between changed (moved, restyled, added or removed).
@@ -97,6 +94,9 @@ pub fn damage(old: &Scene, new: &Scene) -> Damage {
         }
         (i, j) = (i + 1, j + 1);
     }
+    // One that came, went or changed is among those already; its bounds
+    // twice are one rect.
+    rects.extend(new.prims.iter().filter(|p| matches!(p, Prim::Texture(_))).filter_map(|p| bounds(p, new)).filter(|r| area(*r) > 0.0));
     if rects.len() > MOST_CHANGED {
         return Damage::All;
     }
@@ -327,7 +327,8 @@ fn moved_edges(a: &Prim, sa: &Scene, b: &Prim, sb: &Scene) -> Option<Vec<[f32; 4
     let (Prim::Quad(p), Prim::Quad(q)) = (a, b) else { return None };
     let clip = match (p.clip, q.clip) {
         (None, None) => None,
-        (Some(x), Some(y)) if crate::scene::Clip { rect: y.rect, ..x } == y => Some((x, y)),
+        // (A clip around either has corners of its own to look at.)
+        (Some(x), Some(y)) if x.outer == 0 && Clip { rect: y.rect, shape: y.shape, ..x } == y => Some((x, y)),
         _ => return None,
     };
     if !same(&Prim::Quad(Quad { rect: q.rect, clip: q.clip, ..*p }), sa, b, sb) || q.backdrop.is_some_and(|fx| !fx.is_identity()) {
@@ -417,6 +418,25 @@ fn bounds(prim: &Prim, scene: &Scene) -> Option<[f32; 4]> {
 /// take from the scene's arenas compared by content (an insertion before
 /// them moves their spans without changing them).
 fn same(a: &Prim, sa: &Scene, b: &Prim, sb: &Scene) -> bool {
+    if let (Some(x), Some(y)) = (a.clip(), b.clip())
+        && (x.outer > 0 || y.outer > 0)
+    {
+        if !same_clip(x, sa, y, sb) {
+            return false;
+        }
+        if x.outer != y.outer {
+            let mut b = b.clone();
+            if let Some(clip) = b.clip_mut() {
+                *clip = Some(x);
+            }
+            return same_in_clip(a, sa, &b, sb);
+        }
+    }
+    same_in_clip(a, sa, b, sb)
+}
+
+/// [`same`], for two with one clip.
+fn same_in_clip(a: &Prim, sa: &Scene, b: &Prim, sb: &Scene) -> bool {
     fn slice<T>(arena: &[T], span: Span) -> &[T] {
         arena.get(span.start as usize..(span.start + span.len) as usize).unwrap_or(&[])
     }
@@ -441,6 +461,20 @@ fn same(a: &Prim, sa: &Scene, b: &Prim, sb: &Scene) -> bool {
             bare(x) == bare(y) && slice(&sa.inks, x.inks) == slice(&sb.inks, y.inks)
         }
         _ => a == b,
+    }
+}
+
+/// Whether two clips, and every clip around each, are the same.
+fn same_clip(mut a: Clip, sa: &Scene, mut b: Clip, sb: &Scene) -> bool {
+    let outer = |clip: Clip, scene: &Scene| clip.outer.checked_sub(1).and_then(|at| scene.clips.get(at as usize)).copied();
+    loop {
+        if (Clip { outer: 0, ..a }) != (Clip { outer: 0, ..b }) {
+            return false;
+        }
+        match (outer(a, sa), outer(b, sb)) {
+            (Some(x), Some(y)) => (a, b) = (x, y),
+            (x, y) => return x.is_none() && y.is_none(),
+        }
     }
 }
 

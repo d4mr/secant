@@ -32,6 +32,23 @@ use crate::theme::Theme;
 pub trait Model: Any + Clone + Default {}
 impl<T: Any + Clone + Default> Model for T {}
 
+#[cfg(all(unix, feature = "hot-reload"))]
+#[path = "hot/store.rs"]
+mod patched;
+#[cfg(all(unix, feature = "hot-reload"))]
+use patched::{agrees, old_code};
+
+/// Whether the code asking and a stored value mean the same type by `T`:
+/// always, but for code replaced while the program runs (`hot`).
+#[cfg(not(all(unix, feature = "hot-reload")))]
+fn agrees<T: 'static>(_: &dyn Any) -> bool {
+    true
+}
+#[cfg(not(all(unix, feature = "hot-reload")))]
+fn old_code<T: 'static>() -> bool {
+    false
+}
+
 struct Slot {
     value: Box<dyn Any>,
     path: String,
@@ -52,6 +69,8 @@ pub(crate) enum Request {
     FocusTarget(u64),
     ScrollToTarget(u64),
     SelectTarget(u64, usize, usize),
+    /// Put the second in place of the first.
+    Correct(crate::Misspelling, String),
     /// The press in progress is not a drag.
     NoDrag,
 }
@@ -101,6 +120,8 @@ struct ModelMap {
     versions: HashMap<ModelKey, u64>,
     /// Bumped on every write to any model.
     clock: u64,
+    #[cfg(all(unix, feature = "hot-reload"))]
+    patched: patched::Names,
 }
 
 impl Models {
@@ -122,7 +143,12 @@ impl Models {
     /// A snapshot of the instance of `T` that `handle` names, or
     /// `T::default()` the first time.
     pub fn read_in<T: Model>(&self, handle: ModelHandle<T>) -> Rc<T> {
+        if old_code::<T>() {
+            return Rc::new(T::default());
+        }
         let mut map = self.0.borrow_mut();
+        #[cfg(all(unix, feature = "hot-reload"))]
+        map.check::<T>(ModelKey::of(handle));
         let entry = map.values.entry(ModelKey::of(handle)).or_insert_with(|| Rc::new(T::default()) as Rc<dyn Any>);
         match Rc::clone(entry).downcast::<T>() {
             Ok(model) => model,
@@ -134,6 +160,9 @@ impl Models {
     /// Change that instance in place. Every `Ui` reading it rebuilds on its
     /// next frame.
     pub fn update_in<T: Model>(&self, handle: ModelHandle<T>, change: impl FnOnce(&mut T)) {
+        if old_code::<T>() {
+            return;
+        }
         let key = ModelKey::of(handle);
         let mut model = self.read_in(handle);
         // Drop the map's reference so make_mut mutates in place: no view is
@@ -145,6 +174,11 @@ impl Models {
 
     /// Replace that instance.
     pub fn provide_in<T: Model>(&self, handle: ModelHandle<T>, value: T) {
+        if old_code::<T>() {
+            return;
+        }
+        #[cfg(all(unix, feature = "hot-reload"))]
+        self.0.borrow_mut().check::<T>(ModelKey::of(handle));
         self.put(ModelKey::of(handle), Rc::new(value) as Rc<dyn Any>);
     }
 
@@ -322,6 +356,12 @@ pub(crate) enum Dep {
     Wake,
     /// The device scale changed.
     Scale,
+    /// The window got or lost the keyboard.
+    Window,
+    /// What a view picked from a live value ([`Live::select`](crate::Live::select)).
+    Live(u64),
+    /// A fact about the device ([`crate::device`]) changed.
+    Device(crate::device::Fact),
 }
 
 /// The scopes whose answer to [`Cx::focused`] another focus changes: those
@@ -473,6 +513,12 @@ pub(crate) struct Store {
     pub(crate) dirty: bool,
     pub(crate) diagnostics: Vec<String>,
     pub(crate) requests: Vec<Request>,
+    /// What handlers asked to be read out, and whether at once.
+    pub(crate) announce: Vec<(String, bool)>,
+    /// Where a handler wants a screen reader's cursor.
+    pub(crate) read_from: Option<String>,
+    /// The misspelled word the last menu press was on.
+    pub(crate) misspelling: Option<crate::Misspelling>,
     /// The scope path of the view that built the focused element.
     pub(crate) focus_scope: Option<String>,
     /// Host clock, seconds: what `cx.now()` reads.
@@ -485,8 +531,13 @@ pub(crate) struct Store {
     pub(crate) modifiers: crate::input::Modifiers,
     /// Wakes the UI from other threads.
     pub(crate) waker: crate::Waker,
+    /// The patches this `Ui` runs.
+    #[cfg(all(unix, feature = "hot-reload"))]
+    pub(crate) hot: crate::hot::Applied,
     /// Device pixels per point, as the host last said (`None`: 1).
     pub(crate) pixel_scale: Option<f32>,
+    /// Another window has the keyboard, as the host last said.
+    pub(crate) window_inactive: bool,
     /// What changed since the last build began: what the next build's
     /// memoized views check their dependencies against.
     pub(crate) changed: HashSet<Dep>,
@@ -540,6 +591,10 @@ pub(crate) struct Store {
     /// builds again.
     pub(crate) scroll_reads: RefCell<HashMap<u64, crate::scroll::ScrollRead>>,
     pub(crate) clipboard: ClipboardSlot,
+    /// The live values that move, and who watches them.
+    pub(crate) lives: crate::live::Lives,
+    /// What the host said about the device, and the haptics it is to play.
+    pub(crate) device: crate::device::Device,
     /// The person asked for less motion (the system's Reduce Motion).
     pub(crate) reduced_motion: bool,
     /// Set by [`Act::instantly`]: the next frame's boxes jump to where
@@ -627,6 +682,7 @@ impl Store {
         self.slots.retain(|_, slot| slot.seen == build);
         self.memos.retain(|_, memo| memo.seen == build);
         self.scroll_reads.get_mut().retain(|_, read| read.build == build);
+        self.lives.watches.get_mut().retain(|_, watch| watch.build == build);
         // A task whose view left the tree is cancelled with it.
         let slots = &self.slots;
         self.tasks.retain(|slot| slots.contains_key(&slot));
@@ -719,6 +775,11 @@ impl Store {
             {
                 read.build = build;
             }
+            if let Dep::Live(slot) = dep
+                && let Some(watch) = self.lives.watches.get_mut().get_mut(slot)
+            {
+                watch.build = build;
+            }
         }
         for open in &mut self.recording {
             open.deps.extend(recording.deps.iter().copied());
@@ -790,7 +851,7 @@ impl Store {
             ));
         }
         let build = self.build;
-        let stale = self.slots.get(&id).is_some_and(|slot| !slot.value.is::<T>());
+        let stale = self.slots.get(&id).is_some_and(|slot| !slot.value.is::<T>() || !agrees::<T>(&*slot.value));
         if stale {
             self.problem(format!(
                 "state `{path}` changed type to `{}`; its old value was discarded.",
@@ -826,23 +887,23 @@ impl Store {
     }
 
     pub(crate) fn get<T: Any + Clone>(&self, id: u64) -> Option<T> {
-        self.slots.get(&id)?.value.downcast_ref::<T>().cloned()
+        self.get_ref(id).cloned()
     }
 
     pub(crate) fn get_ref<T: Any>(&self, id: u64) -> Option<&T> {
-        self.slots.get(&id)?.value.downcast_ref::<T>()
+        self.slots.get(&id)?.value.downcast_ref::<T>().filter(|value| agrees::<T>(*value))
     }
 
     /// A state's value to change in place without telling its readers:
     /// for what a view sets up as it declares it.
     pub(crate) fn slot_mut<T: Any>(&mut self, id: u64) -> Option<&mut T> {
-        self.slots.get_mut(&id)?.value.downcast_mut::<T>()
+        self.slots.get_mut(&id)?.value.downcast_mut::<T>().filter(|value| agrees::<T>(&**value))
     }
 
     pub(crate) fn with_mut<T: Any>(&mut self, id: u64, change: impl FnOnce(&mut T)) {
         // A handler can outlive its state by one frame (the row was removed
         // by an earlier handler in the same batch). Writing to it is a no-op.
-        if let Some(value) = self.slots.get_mut(&id).and_then(|s| s.value.downcast_mut::<T>()) {
+        if let Some(value) = self.slot_mut(id) {
             change(value);
             self.dirty = true;
             self.changed.insert(Dep::State(id));
@@ -1014,7 +1075,8 @@ impl Writes for Act<'_> {
 }
 
 /// Anything a state can be read through: a view's [`Cx`], a handler's
-/// [`Act`], and the host's [`Ui`](crate::Ui) between frames.
+/// [`Act`], the host's [`Ui`](crate::Ui) between frames, and a driver's
+/// [`Values`](crate::live::Values).
 pub trait Reads: sealed::Sealed {
     #[doc(hidden)]
     #[allow(private_interfaces)]
@@ -1544,6 +1606,18 @@ impl<'a> Cx<'a> {
         seen
     }
 
+    /// What moves the scroll container with this label or key path now: a
+    /// finger, its momentum, or the app. The view builds again when that
+    /// changes.
+    pub fn scroll_motion(&self, target: &str) -> crate::ScrollMotion {
+        let slot = slot_id(&format!("motion:{target}"));
+        self.reads.borrow_mut().push(Dep::ScrollRead(slot));
+        let seen = self.store.scroll_area(target).map(|area| area.motion).unwrap_or_default();
+        let read = crate::scroll::ScrollRead { target: target.to_string(), watch: crate::scroll::ScrollWatch::Motion(seen), build: self.store.build };
+        self.store.scroll_reads.borrow_mut().insert(slot, read);
+        seen
+    }
+
     /// Content coordinates to materialize in a shared scroller. Leave exact
     /// spacers for skipped content. Before layout only the leading overscan
     /// is known. Layout and large jumps refresh the interval before paint.
@@ -1638,6 +1712,16 @@ impl<'a> Cx<'a> {
         self.store.pixel_scale.unwrap_or(1.0)
     }
 
+    /// Whether the window this UI is in has the keyboard, as the host says
+    /// with [`Ui::set_window_active`](crate::Ui::set_window_active); `true`
+    /// until it does. Focus stays where it is while another window is used,
+    /// so a view that draws a caret shows it while this and
+    /// [`Cx::focused`] both hold. Fields do so on their own.
+    pub fn window_active(&self) -> bool {
+        self.reads.borrow_mut().push(Dep::Window);
+        !self.store.window_inactive
+    }
+
     pub(crate) fn diagnose(&mut self, message: String) {
         self.store.problem(message);
     }
@@ -1711,6 +1795,29 @@ impl Act<'_> {
     /// user did not type.
     pub fn select(&mut self, target: &str, anchor: usize, focus: usize) {
         self.store.requests.push(Request::Select(target.to_string(), anchor, focus));
+    }
+
+    /// Have a screen reader read `text` out when it is done with what it is
+    /// saying: something that happened and shows nowhere near what has
+    /// focus ("Copied", "3 results"). Text that stays on screen belongs in
+    /// an element with [`Role::Status`](crate::Role::Status) instead.
+    /// Nothing without a screen reader.
+    pub fn announce(&mut self, text: impl Into<String>) {
+        self.store.announce.push((text.into(), false));
+    }
+
+    /// [`Act::announce`], cutting off what is being said: a failure, or
+    /// something that cannot wait.
+    pub fn announce_now(&mut self, text: impl Into<String>) {
+        self.store.announce.push((text.into(), true));
+    }
+
+    /// Take a screen reader's cursor to the element with this name or key
+    /// path: to what a press made appear, or to the next row when the one it
+    /// was on is gone. Nothing without a screen reader, and keyboard focus
+    /// stays ([`Act::focus`] moves both).
+    pub fn read_from(&mut self, target: impl Into<String>) {
+        self.store.read_from = Some(target.into());
     }
 
     /// The host clock, in seconds.

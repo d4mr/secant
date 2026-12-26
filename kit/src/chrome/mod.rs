@@ -87,8 +87,8 @@ pub use command::{CommandBar, CommandKind, CommandRow, command_bar, command_row}
 pub use drag::{DragFeel, DragHaptics, DropAim, GhostPartner, aimed, drop_aim, ghost_within, page_ghost_size, retarget};
 pub use favicon::{bitmap_palette, favicon_palette};
 pub use favorites::{FavoriteTile, Favorites, PeekBadge, favorite, favorites};
-pub(crate) use frame::{candy_rim, contact_shadow, effective_surface_l};
-pub use frame::{Glaze, PALETTES, Palette, SIDEBAR_BODY, SIDEBAR_NAV, Sidebar, SidebarEdge, WindowFrame, frame_gradient, frame_gradient_between, glaze, sidebar, sidebar_edge, window_frame};
+pub(crate) use frame::effective_surface_l;
+pub use frame::{candy_rim, contact_shadow, Glaze, PALETTES, Palette, SIDEBAR_BODY, SIDEBAR_NAV, Sidebar, SidebarEdge, WindowFrame, frame_gradient, frame_gradient_between, glaze, sidebar, sidebar_edge, window_frame};
 pub use glyphs::{FOLDER_STAGES, Glyph, folder_glyph, glyph};
 pub use phosphor::{phosphor, phosphor_names};
 pub use sheet::{FieldRow, HoverNote, SHEET_ROW_HEIGHT, field_row, hover_note};

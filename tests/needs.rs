@@ -747,6 +747,52 @@ fn a_field_reports_every_edit() {
     assert_eq!(ui.read::<Heard>().0, vec!["o", "ok", "o"]);
 }
 
+/// Typing the letter that an autocomplete had filled in and selected
+/// changes no text, but it is what the person typed.
+#[test]
+fn a_field_reports_typing_what_was_filled_in() {
+    #[derive(Clone, Default)]
+    struct Heard(Vec<String>);
+    let mut ui = Ui::new(theme(), |cx| {
+        let words = cx.state("words", String::new);
+        column().child(field(words).key("f").label("f").width(150.0).on_edit(move |act, text| {
+            let typed = text.to_string();
+            act.update::<Heard>(|h| h.0.push(typed));
+            if text == "ky" {
+                words.set(act, "kyo".to_string());
+                act.select("f", 2, 3);
+            }
+        }))
+    });
+    ui.provide(Heard::default());
+    ui.frame(200.0, 200.0, DT);
+    ui.focus_key("f");
+    for t in ["ky", "o"] {
+        ui.input(Input::Commit { text: t.into() });
+        ui.frame(200.0, 200.0, DT);
+        ui.frame(200.0, 200.0, DT);
+    }
+    ui.input(Input::KeyDown { key: Key::Left, modifiers: Modifiers::NONE, repeat: false });
+    ui.frame(200.0, 200.0, DT);
+    assert_eq!(ui.read::<Heard>().0, vec!["ky", "kyo"], "moving the caret is no edit");
+}
+
+/// The host's keyboard follows the theme around the field.
+#[test]
+fn a_field_has_the_theme_of_its_scope() {
+    let other = secant::theme::Theme::resolve(ThemeSpec { appearance: Appearance::Dark, ..theme() });
+    let mut ui = Ui::new(ThemeSpec { appearance: Appearance::Light, ..theme() }, move |cx| {
+        let (one, two) = (cx.state("one", String::new), cx.state("two", String::new));
+        column().child(field(one).key("one").label("one").width(150.0)).child(row().theme(&other).child(field(two).key("two").label("two").width(150.0)))
+    });
+    for (key, wants) in [("one", Appearance::Light), ("two", Appearance::Dark)] {
+        ui.frame(200.0, 200.0, DT);
+        ui.focus_key(key);
+        ui.frame(200.0, 200.0, DT);
+        assert_eq!(ui.focused_field_theme().spec.appearance, wants);
+    }
+}
+
 /// A drag tells its source when it lifts (once), and its moves and its
 /// drop leave the pointer to the host.
 #[test]

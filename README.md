@@ -8,8 +8,8 @@ them out, animates between one state and the next, and draws them into a
 surface you own. [Tangent](https://tangent.place), a web browser, is built
 with it.
 
-This is a pre-release: the API changes, and only macOS (Metal) has a window
-host today.
+This is a pre-release: the API changes, and it runs on macOS and iOS (Metal)
+today.
 
 ```rust
 use secant::prelude::*;
@@ -51,11 +51,18 @@ fn tab_strip(cx: &mut Cx) -> El {
   over: send input, ask for a frame, draw the scene.
 - **Everything on screen can be read as data**: tests, agents and assistive
   technology use the same tree.
+- **An edit shows while the program runs.** Save a view and it changes in
+  place, with its state kept.
 
 ## Try it
 
-Secant is not on crates.io. It needs Rust 1.95 or later. Clone it and run an
-example:
+Secant needs Rust 1.95 or later. Add it to an app:
+
+```sh
+cargo add secant secant-kit secant-shell
+```
+
+Or clone it and run an example:
 
 ```sh
 cargo run --example tabs -- --out tabs.png       # headless, writes a PNG
@@ -63,13 +70,20 @@ cargo run -p secant-shell --example gallery      # the kit's controls in a windo
 cargo run -p secant-shell --example depth        # translucent windows
 ```
 
-To use it, depend on the clone by path:
+## Hot reload
 
-```toml
-[dependencies]
-secant = { path = "../secant" }
-secant-shell = { path = "../secant/shell" }
+```sh
+tools/dev.sh gallery -p secant-shell
 ```
+
+This builds a program, runs it on the Mac or in the iPhone simulator, and puts
+each saved edit to a view into it while it runs. States, models, focus and
+scroll offsets stay. An edit that doesn't compile shows its error in the
+program until it does. Command-Shift-I shows the element under the pointer and
+what each frame costs. It needs a Mac with Apple silicon, Xcode's command line
+tools and a clone of this repository; call the script by its path from your own
+app's directory. The [hot reload guide](docs/guide/hot-reload.md) says what an
+edit keeps and what restarts the program.
 
 ## What is here
 
@@ -78,6 +92,7 @@ secant-shell = { path = "../secant/shell" }
 | `secant` | the core: views, state, layout, text, color, input, motion and the renderer |
 | [`secant-kit`](kit/README.md) | materials, finishes, controls and browser chrome, on the core's public API |
 | [`secant-shell`](shell/README.md) | a macOS window host, so an app is one `cargo run` |
+| [`secant-ios`](ios/README.md) | a `UIView` for a UIKit or SwiftUI app |
 | [`secant-editor`](editor/README.md) | a code editor, streaming markdown and a terminal |
 
 ## Learn it
@@ -91,11 +106,13 @@ work. These are its pages:
 - [Text and fields](docs/guide/text.md), [color](docs/guide/color.md),
   [paint and glass](docs/guide/paint.md), [motion](docs/guide/motion.md)
 - [Pointer and keyboard](docs/guide/input.md),
+  [touch and gestures](docs/guide/touch.md),
   [scrolling and long lists](docs/guide/lists.md),
   [drag and drop](docs/guide/drag.md), [layers](docs/guide/layers.md)
 - [Work that takes time](docs/guide/tasks.md),
   [what runs again](docs/guide/rebuilds.md),
   [testing](docs/guide/testing.md),
+  [hot reload](docs/guide/hot-reload.md),
   [accessibility](docs/guide/accessibility.md)
 - [Put Secant in your app](docs/guide/hosting.md), and the longer notes in
   [embedding](docs/embedding.md)
@@ -105,13 +122,13 @@ examples run on the page.
 
 ## Limits
 
-- Only macOS (Metal) has a window host and an accessibility adapter. The core
+- Only macOS and iOS (Metal) have a host and an accessibility adapter. The core
   also compiles to WebAssembly. Windows and Linux have not been run.
-- Fields edit plain text. There is no spell checker, and no justified text.
-- Assistive technology gets the bounds of a field, not of each character.
-- Nested clips intersect as rectangles that keep the inner radius.
+- A field sets all its text in one font and weight.
+- Gestures answer fingers, not yet a mouse or trackpad.
+- On macOS, VoiceOver hears a heading without its level and does not list an
+  element's own actions.
 - Colors blend in gamma-encoded sRGB, as in browsers, not in linear light.
-- There is no hot reload.
 
 ## Tests
 

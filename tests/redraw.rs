@@ -209,17 +209,56 @@ fn glass_is_drawn_again_when_what_it_sees_changes() {
     });
 }
 
-/// A host texture changes without the scene changing: every frame with
-/// one is drawn whole.
+/// A host texture's pixels change without the scene changing: every frame
+/// draws its own box again, what glass shows of it, and nothing else.
 #[test]
-fn a_frame_with_a_host_texture_is_always_drawn_whole() {
-    let page = ExternalTexture::new(32, 32);
-    let mut ui = Ui::new(theme(265.0), move |_| stack().fill_width().fill_height().fill(Tok::Surface).child(texture(&page).size(40.0, 40.0).offset(10.0, 10.0)));
-    let mut kept = Headless::new().expect("a GPU");
-    for n in 0..3 {
+fn a_host_texture_is_drawn_again_in_its_own_box() {
+    const SIDE: u32 = 32;
+    for (what, glass, most) in [("alone", false, 0.05), ("under glass", true, 0.30)] {
+        let page = ExternalTexture::new(SIDE, SIDE).opaque();
+        let shown = page.clone();
+        let mut ui = Ui::new(theme(265.0), move |_| {
+            let bar = el().size(60.0, 60.0).offset(30.0, 30.0).radius(12.0).backdrop(Backdrop::blur(4.0)).fill(Paint::white(0.05));
+            stack()
+                .fill_width()
+                .fill_height()
+                .fill(Tok::Surface)
+                .children(stripes())
+                .child(texture(&shown).size(40.0, 40.0).offset(10.0, 10.0).radius(8.0))
+                .children(glass.then_some(bar))
+        });
+        let mut kept = Headless::new().expect("a GPU");
+        let mut whole = Headless::with_context(kept.context());
+        let context = kept.context().clone();
+        let host = context.device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d { width: SIDE, height: SIDE, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let view = host.create_view(&Default::default());
+        kept.set_texture(&page, &view);
+        whole.set_texture(&page, &view);
         ui.frame(W, H, DT);
-        let (_, drawn) = kept.redraw(ui.scene(), W, H, 2.0, None).unwrap();
-        assert_eq!(drawn, Drawn::All, "frame {n}");
+        for n in 0..4u8 {
+            // The host draws; the scene is the same one.
+            let pixels: Vec<u8> = (0..SIDE * SIDE).flat_map(|_| [60 * n, 255 - 60 * n, 128, 255]).collect();
+            let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(SIDE * 4), rows_per_image: None };
+            context.queue.write_texture(host.as_image_copy(), &pixels, layout, host.size());
+            let (image, drawn) = kept.redraw(ui.scene(), W, H, 2.0, None).unwrap();
+            whole.forget();
+            let (reference, _) = whole.redraw(ui.scene(), W, H, 2.0, None).unwrap();
+            same(&image, &reference, &format!("{what}: frame {n} ({drawn:?})"));
+            if n > 0 {
+                assert!(matches!(drawn, Drawn::Part(_)), "{what}: frame {n} drew {drawn:?}");
+                let share = kept.stats().pixels as f32 / (W * H * 4.0);
+                assert!(share < most, "{what}: {share} of the frame");
+            }
+        }
     }
 }
 

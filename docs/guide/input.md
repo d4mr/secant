@@ -6,6 +6,8 @@ Hear presses, keys and shortcuts on the element they're about. What nobody wants
 
 `.on_press(..)` is a click, a tap, or Enter and Space when the element has focus. Give it a role and a label, and it works for assistive technology too.
 
+A finger's tap presses too. Swipes, pinches and drags by finger are [gestures](crate::guide::touch).
+
 Need more? `.on_pointer_down(..)`, `.on_pointer_move(..)`, `.on_click(..)`, `.on_context_menu(..)` and `.on_release(..)` get a [`Pointer`](crate::Pointer) with the position, the button, the click count and the keys held down. They run on the element that was hit, then on each one around it, until a handler calls [`act.stop()`](crate::Act::stop). `.capture()` keeps the pointer for as long as the button is down.
 
 ## Keys

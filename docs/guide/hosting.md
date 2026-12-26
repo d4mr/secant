@@ -47,9 +47,28 @@ When nothing is moving, nothing is drawn, and the host can sleep.
 
 `ui.input(..)` answers [`Handled::No`](crate::Handled::No) for a press on empty space, a key nobody asked for, or a scroll over something that doesn't scroll. Do with it whatever your app would have done without Secant.
 
+## What only you can reach
+
+| Give | So that |
+| --- | --- |
+| [`ui.set_clipboard(..)`](crate::Ui::set_clipboard) | fields can copy and paste |
+| [`ui.set_wake_host(..)`](crate::Ui::set_wake_host) | another thread can ask for a frame |
+| [`ui.set_speller(..)`](crate::Ui::set_speller) | fields can mark misspelled words |
+| [`ui.set_window_active(..)`](crate::Ui::set_window_active) | the caret goes while another window is used |
+| [`ui.set_preferences(..)`](crate::Ui::set_preferences) | text is bold, and views can ask what else the person has set |
+| [`ui.set_reduced_motion(..)`](crate::Ui::set_reduced_motion), [`ui.set_text_scale(..)`](crate::Ui::set_text_scale) and the like | the same settings reach the core's own motion and text |
+
+A speller doesn't have to know at once. It answers `None`, finds out on its own time and wakes the `Ui`. Until then the word just has no mark.
+
 ## On a Mac
 
 [`Surface::from_core_animation_layer`](crate::gpu::Surface::from_core_animation_layer) draws into a `CAMetalLayer` that you own, and leaves it transparent wherever the scene is. Run it from the view's `CADisplayLink`, one frame for each tick. The [`macos_input`](crate::macos_input) module turns an `NSEvent` into an [`Input`](crate::Input).
+
+## On a phone
+
+A phone takes the GPU away from an app in the background, and may end one that goes on. Stop asking for frames, and call [`wait_until_scheduled`](crate::gpu::Surface::wait_until_scheduled) before you tell the system you are done. [`trim`](crate::gpu::Surface::trim) gives back what the next frame can make again.
+
+`wgpu` panics on an error nobody hears. [`outlive_errors`](crate::gpu::GpuContext::outlive_errors) turns a failed frame, or a device that is gone, into an answer from [`take_failure`](crate::gpu::Surface::take_failure): draw again, or make a new context. The `secant-ios` crate does all of this, and is the example to read.
 
 ## On the web
 

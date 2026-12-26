@@ -194,12 +194,22 @@ pub struct Editor {
     clipboard: Option<Box<dyn Clipboard>>,
     memory_clipboard: String,
     clip_meta: Option<ClipMeta>,
+    composing: Option<Composing>,
     kill: String,
     drag: Option<Drag>,
     pub auto_pair: bool,
     pub auto_indent: bool,
     /// Rows kept between the caret and the edge when scrolling to it.
     pub scroll_margin: u32,
+}
+
+/// Text an input method is composing ([`Editor::compose`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Composing {
+    pub(crate) id: InlayId,
+    /// The caret in it, a byte.
+    pub caret: usize,
+    pub text: String,
 }
 
 impl Default for Editor {
@@ -253,6 +263,7 @@ impl Editor {
             clipboard: None,
             memory_clipboard: String::new(),
             clip_meta: None,
+            composing: None,
             kill: String::new(),
             drag: None,
             auto_pair: true,
@@ -318,8 +329,24 @@ impl Editor {
         self.display.set_wrap_width(columns);
     }
 
+    /// A clipboard of this editor's own. Without one its view uses the
+    /// `Ui`'s ([`Editor::run_with`]).
     pub fn set_clipboard(&mut self, clipboard: impl Clipboard + 'static) {
         self.clipboard = Some(Box::new(clipboard));
+    }
+
+    /// [`Editor::run`], copying to and pasting from `clipboard` unless the
+    /// editor has its own.
+    pub fn run_with(&mut self, command: Command, clipboard: &mut dyn Clipboard) -> bool {
+        let writes = matches!(command, Command::Copy | Command::Cut) && self.clipboard.is_none();
+        if command == Command::Paste && self.clipboard.is_none() {
+            self.memory_clipboard = clipboard.read().unwrap_or_default();
+        }
+        let ran = self.run(command);
+        if ran && writes {
+            clipboard.write(self.memory_clipboard.clone());
+        }
+        ran
     }
 
     fn indent_unit(&self) -> String {
@@ -1469,6 +1496,35 @@ impl Editor {
         self.display.fold(&self.buffer, range)
     }
 
+    /// Show what an input method is composing at the newest caret, over what
+    /// was selected, without putting it in the buffer. `caret` is a byte of
+    /// `text`. Empty text ends it.
+    pub fn compose(&mut self, text: &str, caret: Option<usize>) {
+        if let Some(old) = self.composing.take() {
+            self.display.remove_inlay(&self.buffer, old.id);
+        }
+        if text.is_empty() || self.read_only {
+            return;
+        }
+        if self.selections().iter().any(|sel| !sel.is_empty()) {
+            // As typing does, so one undo takes back both.
+            self.delete_with(EditKind::Typing, |_, sel| sel.range());
+        }
+        // One row, whatever it is sent.
+        let text = text.replace(['\n', '\r', '\t'], " ");
+        let mut caret = caret.unwrap_or(text.len()).min(text.len());
+        while !text.is_char_boundary(caret) {
+            caret -= 1;
+        }
+        let id = self.display.insert_inlay(&self.buffer, self.newest().head, &text);
+        self.composing = Some(Composing { id, caret, text });
+    }
+
+    /// What is being composed.
+    pub fn composing(&self) -> Option<&Composing> {
+        self.composing.as_ref()
+    }
+
     /// Show `text` at `offset` without putting it in the buffer (type
     /// hints, ghost completions). It moves with edits around it.
     pub fn insert_inlay(&mut self, offset: usize, text: &str) -> InlayId {
@@ -1808,7 +1864,6 @@ impl Editor {
         let mut sels: Vec<Sel> = self.selections().into_iter().filter(|s| s.id != drag.id).collect();
         sels.push(Sel { id: drag.id, tail, head, goal: None });
         self.store(sels);
-        self.autoscroll();
     }
 
     pub fn release(&mut self) {

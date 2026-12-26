@@ -1,18 +1,17 @@
 //! Block layout: a segment's nodes to positioned items at a width.
 //!
-//! Text is wrapped here, not by the text element: each logical line is
-//! shaped once as one line (`text::shape_rich_line`), and broken greedily
-//! at word boundaries using the shaped caret positions. Each wrapped line
-//! becomes its own single-line rich text item. That makes a block's height
-//! exact without a layout pass (what virtualization and scroll anchoring
-//! need) and gives every line the caret positions that pointer selection
-//! needs. Code blocks and tables are laid out by count (lines, rows) and
-//! build only their visible lines and rows in the view.
+//! A paragraph is one text element, wrapped by core. The same call that the
+//! element makes ([`shape_rich_wrapped`]) says here where it breaks, so a
+//! block's height is exact without a layout pass (what virtualization and
+//! scroll anchoring need), and pointer selection reads its caret positions.
+//! Code blocks and tables are laid out by count (lines, rows) and build only
+//! their visible lines and rows in the view.
 
 use std::collections::HashMap;
 use std::ops::Range;
+use std::rc::Rc;
 
-use secant::text::{Font, Span, shape_rich_line};
+use secant::text::{Font, ShapedText, Span, shape_line_in, shape_rich_line, shape_rich_wrapped};
 use secant::theme::{Ink, Paint, Tok};
 use unicode_width::UnicodeWidthChar;
 
@@ -67,29 +66,35 @@ impl MarkdownStyle {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Deco {
-    Underline,
-    Strike,
-}
-
-/// One wrapped line of text.
+/// One line of the source's text, wrapped at `w`.
 #[derive(Clone, Debug)]
 pub(crate) struct TextItem {
     pub x: f32,
     pub y: f32,
-    pub h: f32,
+    pub w: f32,
+    /// From one line to the next.
+    pub line_h: f32,
     pub text: String,
     pub spans: Vec<Span>,
     pub size: f32,
     pub weight: f32,
     pub ink: Paint,
-    /// Plain-text offset of `text[0]` in the segment.
+    /// Plain-text offset of `text[0]` in the segment; `usize::MAX` for a
+    /// list's marker, which is not part of the text.
     pub plain: usize,
-    /// The x of every byte boundary of `text` (continuation bytes repeat
-    /// the previous boundary), relative to `x`; `text.len() + 1` entries.
-    pub xs: Vec<f32>,
-    pub deco: Vec<(f32, f32, Deco)>,
+    pub shaped: Rc<ShapedText>,
+    /// Inline code: `[x, line, width]`.
+    pub chips: Vec<(f32, usize, f32)>,
+    /// A heading, and its level.
+    pub heading: Option<u8>,
+    /// Another item's text goes on from this one's.
+    pub continues: bool,
+}
+
+impl TextItem {
+    pub fn height(&self) -> f32 {
+        self.shaped.lines.len() as f32 * self.line_h
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -130,7 +135,7 @@ impl Item {
     /// Vertical extent, for culling.
     pub fn span(&self) -> (f32, f32) {
         match self {
-            Item::Text(t) => (t.y, t.y + t.h),
+            Item::Text(t) => (t.y, t.y + t.height()),
             Item::Quad { y, h, .. } => (*y, *y + *h),
             Item::Check { y, size, .. } => (*y, *y + *size),
             Item::Code(c) => (c.y, c.y + c.h),
@@ -265,141 +270,12 @@ pub(crate) type Caches = HashMap<usize, BlockCaches>;
 // ---------------------------------------------------------------------------
 // Text.
 
-/// The caret x of every byte boundary of a line of text, shaped as one line.
-pub(crate) fn measure(text: &str, spans: &[Span], size: f32, weight: f32) -> Vec<f32> {
-    let len = text.len();
-    let mut xs = vec![f32::NAN; len + 1];
-    if len == 0 {
-        xs[0] = 0.0;
-        return xs;
-    }
-    let shaped = shape_rich_line(text, spans, Font::System, size, weight);
-    for e in &shaped.edges {
-        let b = e.byte as usize;
-        if e.line == 0 && b <= len && text.is_char_boundary(b) && e.x.is_finite() {
-            xs[b] = e.x;
-        }
-    }
-    if xs[0].is_nan() {
-        xs[0] = 0.0;
-    }
-    if xs[len].is_nan() {
-        xs[len] = shaped.width.max(0.0);
-    }
-    // Fill gaps: continuation bytes repeat the boundary before them; a
-    // boundary the shaper skipped (inside a cluster) does too.
-    let mut last = 0.0;
-    for x in xs.iter_mut() {
-        if x.is_nan() {
-            *x = last;
-        } else {
-            last = *x;
-        }
-    }
-    xs
-}
-
-fn is_wide(c: char) -> bool {
-    c.width().unwrap_or(1) >= 2
-}
-
-/// Where a line may break: byte offsets in ascending order, ending with
-/// `text.len()`.
-fn break_points(text: &str) -> Vec<usize> {
-    let mut out = Vec::new();
-    let mut prev: Option<char> = None;
-    for (i, c) in text.char_indices() {
-        if let Some(p) = prev {
-            let after_space = p.is_whitespace() && !c.is_whitespace();
-            let cjk = (is_wide(p) || is_wide(c)) && !c.is_whitespace() && !p.is_whitespace();
-            let after_dash = (p == '-' || p == '/') && c.is_alphanumeric();
-            if after_space || cjk || after_dash {
-                out.push(i);
-            }
-        }
-        prev = Some(c);
-    }
-    out.push(text.len());
-    out
-}
-
-/// Greedy line breaking of one logical line at `width`, given the caret x
-/// of every byte boundary. Trailing spaces hang past the edge; a word
-/// longer than the width breaks between characters.
-pub(crate) fn wrap(text: &str, xs: &[f32], width: f32) -> Vec<Range<usize>> {
-    let len = text.len();
-    if len == 0 {
-        return vec![0..0];
-    }
-    let width = width.max(1.0);
-    let points = break_points(text);
-    let trimmed = |a: usize, b: usize| a + text[a..b].trim_end().len();
-    let mut out = Vec::new();
-    let mut a = 0;
-    let mut k = 0;
-    while a < len {
-        while k < points.len() && points[k] <= a {
-            k += 1;
-        }
-        let mut best = None;
-        let mut j = k;
-        while j < points.len() {
-            let b = points[j];
-            if xs[trimmed(a, b)] - xs[a] <= width + 0.5 {
-                best = Some(b);
-                j += 1;
-            } else {
-                break;
-            }
-        }
-        let b = match best {
-            Some(b) => b,
-            None => {
-                // No break fits: break between characters, at least one.
-                let mut b = a;
-                for (i, c) in text[a..].char_indices() {
-                    let end = a + i + c.len_utf8();
-                    if xs[end] - xs[a] > width && b > a {
-                        break;
-                    }
-                    b = end;
-                }
-                b
-            }
-        };
-        out.push(a..b);
-        a = b;
-    }
-    out
-}
-
 const STRONG: f32 = 600.0;
 
-/// Spans that change shaping (weight, slant) for a range of an inline.
-fn shape_spans(inline: &Inline, range: Range<usize>) -> Vec<Span> {
-    let mut out = Vec::new();
-    for run in &inline.runs {
-        let s = run.range.start.max(range.start);
-        let e = run.range.end.min(range.end);
-        if s >= e {
-            continue;
-        }
-        let mut span = Span::new(s - range.start..e - range.start);
-        if run.style.has(Style::STRONG) {
-            span = span.weight(STRONG);
-        }
-        if run.style.has(Style::EM) {
-            span = span.italic();
-        }
-        if span.weight.is_some() || span.italic {
-            out.push(span);
-        }
-    }
-    out
-}
-
 /// The spans an inline's runs draw with over `range` (relative to it).
-pub(crate) fn draw_spans(inline: &Inline, range: Range<usize>) -> Vec<Span> {
+/// Inline code has no background here: its chip is drawn under the text,
+/// rounded and no higher than the letters need.
+pub(crate) fn spans(inline: &Inline, range: Range<usize>) -> Vec<Span> {
     let mut out = Vec::new();
     for run in &inline.runs {
         let s = run.range.start.max(range.start);
@@ -416,21 +292,39 @@ pub(crate) fn draw_spans(inline: &Inline, range: Range<usize>) -> Vec<Span> {
             span = span.italic();
         }
         if st.has(Style::LINK) {
-            span = span.ink(Ink::Accent);
+            span = span.ink(Ink::Accent).underline(Ink::Accent);
         } else if st.has(Style::IMAGE) || st.has(Style::HTML) {
             span = span.ink(Ink::Faint);
+        }
+        if st.has(Style::STRIKE) {
+            span = span.strikethrough();
         }
         if st.has(Style::CODE) {
             // Code is primary ink on its chip wherever it sits, links
             // included (their underline marks them): quiet and accent inks
             // lose too much contrast on the chip.
-            span = span.ink(Ink::Primary);
-            span = span.background(Tok::Hover);
+            span = span.ink(Ink::Primary).font(Font::Mono);
         }
         out.push(span);
     }
     out
 }
+
+/// Where the inline code of `range` stands in `shaped`.
+pub(crate) fn chips(inline: &Inline, range: Range<usize>, shaped: &ShapedText) -> Vec<(f32, usize, f32)> {
+    let mut out = Vec::new();
+    for run in inline.runs.iter().filter(|run| run.style.has(Style::CODE)) {
+        let (s, e) = (run.range.start.max(range.start), run.range.end.min(range.end));
+        if s < e {
+            shaped.range_rects(s - range.start..e - range.start, |line, r| out.push((r[0], line, r[2])));
+        }
+    }
+    out
+}
+
+/// Lines in one item. A longer text (a pasted log, a minified file) is cut
+/// where a line ends, so only what is in view is drawn.
+const ITEM_LINES: usize = 120;
 
 // ---------------------------------------------------------------------------
 // Blocks.
@@ -449,11 +343,12 @@ struct Text {
     line_h: f32,
     weight: f32,
     ink: Paint,
+    heading: Option<u8>,
 }
 
 impl Ctx<'_> {
     fn body(&self, ink: Paint) -> Text {
-        Text { size: self.style.font_size, line_h: self.style.line_height, weight: 400.0, ink }
+        Text { size: self.style.font_size, line_h: self.style.line_height, weight: 400.0, ink, heading: None }
     }
 
     /// Wrap an inline at `x`, `width` from `y`; returns the y below it.
@@ -462,46 +357,55 @@ impl Ctx<'_> {
         let mut start = 0;
         loop {
             let end = text[start..].find('\n').map(|i| start + i).unwrap_or(text.len());
-            let line = &text[start..end];
-            let xs = measure(line, &shape_spans(inline, start..end), t.size, t.weight);
-            for r in wrap(line, &xs, width) {
-                let x0 = xs[r.start];
-                let local: Vec<f32> = xs[r.start..=r.end].iter().map(|v| v - x0).collect();
-                let abs = start + r.start..start + r.end;
-                let mut deco = Vec::new();
-                for run in &inline.runs {
-                    let s = run.range.start.max(abs.start);
-                    let e = run.range.end.min(abs.end);
-                    if s >= e {
-                        continue;
-                    }
-                    let (a, b) = (local[s - abs.start], local[e - abs.start]);
-                    if run.style.has(Style::LINK) {
-                        deco.push((a, b, Deco::Underline));
-                    }
-                    if run.style.has(Style::STRIKE) {
-                        deco.push((a, b, Deco::Strike));
-                    }
-                }
-                self.items.push(Item::Text(TextItem {
-                    x,
-                    y,
-                    h: t.line_h,
-                    text: text[abs.clone()].to_string(),
-                    spans: draw_spans(inline, abs.clone()),
-                    size: t.size,
-                    weight: t.weight,
-                    ink: t.ink,
-                    plain: inline.base + abs.start,
-                    xs: local,
-                    deco,
-                }));
-                y += t.line_h;
-            }
+            y = self.line(inline, start..end, t, x, width, y);
             if end >= text.len() {
                 break;
             }
             start = end + 1;
+        }
+        y
+    }
+
+    /// Wrap one line of the source's text.
+    fn line(&mut self, inline: &Inline, range: Range<usize>, t: Text, x: f32, width: f32, mut y: f32) -> f32 {
+        let shape = |range: Range<usize>| {
+            let spans = spans(inline, range.clone());
+            (shape_rich_wrapped(&inline.text[range], &spans, Font::System, t.size, t.weight, width), spans)
+        };
+        let mut whole = Some(shape(range.clone()));
+        let shaped = &whole.as_ref().expect("just made").0;
+        // Where its pieces end: a piece wraps as it does in the whole.
+        let mut ends: Vec<usize> = (1..shaped.lines.len().div_ceil(ITEM_LINES))
+            .filter_map(|k| {
+                let line = (k * ITEM_LINES) as u32;
+                let from = shaped.edges.partition_point(|e| e.line < line);
+                shaped.edges[from..].iter().take_while(|e| e.line == line).map(|e| range.start + e.byte as usize).min()
+            })
+            .collect();
+        ends.push(range.end);
+        let one = ends.len() == 1;
+        let mut start = range.start;
+        for end in ends {
+            let (shaped, spans) = whole.take().filter(|_| one).unwrap_or_else(|| shape(start..end));
+            let item = TextItem {
+                x,
+                y,
+                w: width,
+                line_h: t.line_h,
+                text: inline.text[start..end].to_string(),
+                chips: chips(inline, start..end, &shaped),
+                spans,
+                size: t.size,
+                weight: t.weight,
+                ink: t.ink,
+                plain: inline.base + start,
+                shaped: Rc::new(shaped),
+                heading: t.heading,
+                continues: end < range.end,
+            };
+            y += item.height();
+            self.items.push(Item::Text(item));
+            start = end;
         }
         y
     }
@@ -535,7 +439,7 @@ impl Ctx<'_> {
                 };
                 let ink = if *level >= 5 { Paint::Ink(Ink::Quiet) } else { ink };
                 let y = if first { y } else { y + top };
-                let t = Text { size: size.round(), line_h: line_h.round(), weight, ink };
+                let t = Text { size: size.round(), line_h: line_h.round(), weight, ink, heading: Some(*level) };
                 self.inline(text, t, x, width, y)
             }
             Node::Code(code) => {
@@ -609,21 +513,23 @@ impl Ctx<'_> {
                         Some(start) => format!("{}.", start.saturating_add(i as u64)),
                         None => ["•", "◦", "▪"][depth.min(2)].to_string(),
                     };
-                    let xs = measure(&marker, &[], s.font_size, 400.0);
-                    let w = xs.last().copied().unwrap_or(0.0);
-                    let mx = cx - 8.0 - w;
+                    let shaped = shape_line_in(&marker, Font::System, s.font_size, 400.0);
+                    let w = shaped.width;
                     self.items.push(Item::Text(TextItem {
-                        x: mx,
+                        x: cx - 8.0 - w,
                         y: top,
-                        h: first_h,
+                        w: w + 1.0,
+                        line_h: first_h,
                         text: marker,
                         spans: Vec::new(),
                         size: s.font_size,
                         weight: 400.0,
                         ink: Paint::Ink(Ink::Quiet),
                         plain: usize::MAX,
-                        xs,
-                        deco: Vec::new(),
+                        shaped: Rc::new(shaped),
+                        chips: Vec::new(),
+                        heading: None,
+                        continues: false,
                     }));
                 }
             }
@@ -656,8 +562,8 @@ impl Ctx<'_> {
             let mut w = vec![0.0f32; ncols];
             for row in std::iter::once(&table.head).chain(table.rows.iter().take(SAMPLE_ROWS)) {
                 for (c, cell) in row.iter().take(ncols).enumerate() {
-                    let xs = measure(&cell.text, &shape_spans(cell, 0..cell.text.len()), s.font_size, 400.0);
-                    w[c] = w[c].max(xs.last().copied().unwrap_or(0.0));
+                    let line = shape_rich_line(&cell.text, &spans(cell, 0..cell.text.len()), Font::System, s.font_size, 400.0);
+                    w[c] = w[c].max(line.width);
                 }
             }
             let natural: Vec<f32> = w.iter().map(|w| (w + 2.0 * CELL_PAD + 2.0).min(420.0)).collect();

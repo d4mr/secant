@@ -25,6 +25,7 @@ fn form(cx: &mut Cx) -> El {
         .child(field(plain).label("Plain").width(200.0))
         .child(field(secret).label("Secret").secure().width(200.0))
         .child(text(format!("replaced:{replaced}")))
+        .child(text(format!("custom:{}", custom.get(cx))))
         .child(
             el().size(200.0, 28.0)
                 .label("Custom")
@@ -106,6 +107,32 @@ fn an_on_text_element_keeps_its_own_document() {
     assert_eq!(ui.focused_field_marked_utf16(), None);
     assert_eq!(ui.focused_field_substring_utf16(0, 1), None);
     assert!(!ui.focused_field_select_utf16(0, 0));
+}
+
+/// Its composition is over when a field's would be: on a press in it, and
+/// when focus leaves. It is told to commit the text as it stands, once.
+#[test]
+fn an_on_text_elements_composition_ends_like_a_fields() {
+    let mut ui = ui();
+    click(&mut ui, "Custom");
+    assert_eq!(compose(&mut ui, "か😀", None), Handled::Yes);
+    assert_eq!(ui.focused_field_marked_utf16(), Some((0, 3)), "in units, from zero");
+    click(&mut ui, "Custom");
+    assert_eq!(ui.focused_field_marked_utf16(), None);
+    assert!(ui.find_label("custom:か😀").is_some(), "a press takes it");
+    compose(&mut ui, "ん", None);
+    click(&mut ui, "Plain");
+    assert!(ui.find_label("custom:か😀ん").is_some(), "so does focus leaving");
+    // Cancelled, and committed by the input method: nothing left to take.
+    click(&mut ui, "Custom");
+    compose(&mut ui, "x", None);
+    compose(&mut ui, "", None);
+    assert_eq!(ui.focused_field_marked_utf16(), None);
+    compose(&mut ui, "y", None);
+    ui.input(Input::Commit { text: "z".into() });
+    click(&mut ui, "Custom");
+    click(&mut ui, "Plain");
+    assert!(ui.find_label("custom:か😀んz").is_some());
 }
 
 #[test]

@@ -140,35 +140,179 @@ pub fn corner_reach(r: f32, half: [f32; 2], squircle: bool) -> f32 {
 pub const SQUIRCLE_REACH: f32 = 1.6;
 
 /// A shape that a primitive is clipped to: nothing of it shows outside.
-/// Nested clips in one transform are intersected as rectangles keeping the
-/// innermost clip's corners; across transforms the innermost clip wins.
+///
+/// A clip inside another is cut to both. Where one shape can say it (the
+/// inner one well inside the outer, a list filling a rounded sheet, a card
+/// cut straight by a list's edge) that one is all there is; where two sets
+/// of corners meet, `outer` names the clip around this one, which cuts it
+/// too.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Clip {
-    /// `[x, y, width, height]` in the clip's layout space.
+    /// `[x, y, width, height]` in the clip's layout space: what can show
+    /// through it and every clip around it, corners aside.
     pub rect: [f32; 4],
+    /// The box its corners are the corners of: `rect`, or larger where a
+    /// clip in `outer` cuts it.
+    pub shape: [f32; 4],
     /// Top-left, top-right, bottom-right, bottom-left.
     pub radii: [f32; 4],
     pub squircle: bool,
     /// From the clip's layout space to the target.
     pub xf: Affine,
+    /// The clip around this one that also cuts what it clips:
+    /// [`Scene::clips`], counted from 1; 0 for none.
+    pub outer: u32,
 }
 
+/// How near two corners are the same corner, logical pixels.
+const SAME: f32 = 1e-3;
+
 impl Clip {
-    pub fn rounded(rect: [f32; 4], radius: f32) -> Clip {
-        Clip { rect, radii: [radius; 4], squircle: false, xf: Affine::IDENTITY }
+    pub fn new(rect: [f32; 4], radii: [f32; 4], squircle: bool, xf: Affine) -> Clip {
+        Clip { rect, shape: rect, radii, squircle, xf, outer: 0 }
     }
 
-    /// The part of `self` inside `outer`, keeping this clip's corners. A
-    /// clip holds one rect, so `outer` is taken in this clip's space: exact
-    /// when the two differ by a move or a scale, its bounding box when one
-    /// is turned against the other (never cutting what `outer` shows).
-    pub fn within(self, outer: Option<Clip>) -> Clip {
+    pub fn rounded(rect: [f32; 4], radius: f32) -> Clip {
+        Clip::new(rect, [radius; 4], false, Affine::IDENTITY)
+    }
+
+    /// `outer`'s box in this clip's space: exact when the two differ by a
+    /// move or a scale, its bounding box when one is turned against the
+    /// other (never cutting what `outer` shows).
+    fn from_outside(&self, outer: &Clip, rect: [f32; 4]) -> [f32; 4] {
+        if outer.xf == self.xf { rect } else { self.xf.inverse().then(&outer.xf).bounds(rect) }
+    }
+
+    /// The part of this clip's box inside `outer`'s, corners aside.
+    pub(crate) fn seen_in(&self, outer: Option<Clip>) -> [f32; 4] {
+        outer.map_or(self.rect, |outer| intersect(self.rect, self.from_outside(&outer, outer.rect)))
+    }
+
+    /// `self` inside `outer`. A clip that one shape cannot say goes to
+    /// `clips` (the scene's), named by the result's `outer`.
+    pub fn within(self, outer: Option<Clip>, clips: &mut Vec<Clip>) -> Clip {
         let Some(outer) = outer else { return self };
-        let there = if outer.xf == self.xf { outer.rect } else { self.xf.inverse().then(&outer.xf).bounds(outer.rect) };
-        let [x0, y0] = [self.rect[0].max(there[0]), self.rect[1].max(there[1])];
-        let x1 = (self.rect[0] + self.rect[2]).min(there[0] + there[2]);
-        let y1 = (self.rect[1] + self.rect[3]).min(there[1] + there[3]);
-        Clip { rect: [x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)], ..self }
+        if let Some(clip) = self.plainly_in(&outer) {
+            return clip;
+        }
+        let rect = self.seen_in(Some(outer));
+        let mut clip = self;
+        let mut around = outer;
+        loop {
+            match clip.fold(&around) {
+                Some(folded) => clip = folded,
+                None => {
+                    // Siblings cut by one clip share its entry.
+                    let recent = clips.len().saturating_sub(8);
+                    let at = clips[recent..].iter().rposition(|c| *c == around).map(|at| at + recent).unwrap_or_else(|| {
+                        clips.push(around);
+                        clips.len() - 1
+                    });
+                    clip.outer = at as u32 + 1;
+                    break;
+                }
+            }
+            match around.outer.checked_sub(1).and_then(|at| clips.get(at as usize)) {
+                Some(next) => around = *next,
+                None => break,
+            }
+        }
+        clip.rect = if clip.outer == 0 { clip.shape } else { rect };
+        clip
+    }
+
+    /// The answer for most clips in a frame, at the cost of comparing boxes:
+    /// one clear of `outer`'s corners is itself, one outside it is nothing.
+    /// `None` when it takes more than that to say.
+    fn plainly_in(&self, outer: &Clip) -> Option<Clip> {
+        if outer.outer != 0 || outer.xf != self.xf {
+            return None;
+        }
+        let ([x, y, w, h], [ox, oy, ow, oh]) = (self.shape, outer.shape);
+        let (left, top, right, bottom) = (x - ox, y - oy, ox + ow - x - w, oy + oh - y - h);
+        if left >= 0.0 && top >= 0.0 && right >= 0.0 && bottom >= 0.0 {
+            let [a, b, c, d] = outer.radii;
+            let reach = a.max(b).max(c).max(d) * if outer.squircle { SQUIRCLE_REACH } else { 1.0 };
+            return (left.min(right) >= reach || top.min(bottom) >= reach).then_some(*self);
+        }
+        let nothing = left.min(right) <= -w || top.min(bottom) <= -h;
+        nothing.then(|| Clip::new([x.max(ox), y.max(oy), 0.0, 0.0], [0.0; 4], false, self.xf))
+    }
+
+    /// The one shape that is inside both this one and `outer`'s own, if
+    /// there is one.
+    fn fold(self, outer: &Clip) -> Option<Clip> {
+        // Convex shapes: inside when every corner is.
+        let to_outer = if outer.xf == self.xf { Affine::IDENTITY } else { outer.xf.inverse().then(&self.xf) };
+        let corners = |[x, y, w, h]: [f32; 4]| [[x, y], [x + w, y], [x + w, y + h], [x, y + h]];
+        if corners(self.shape).iter().all(|&p| outer.in_shape(to_outer.apply(p), SAME)) {
+            return Some(self);
+        }
+        let [a, b, c, d, ..] = if outer.xf == self.xf { Affine::IDENTITY.0 } else { self.xf.inverse().then(&outer.xf).0 };
+        let round = outer.radii.iter().any(|&r| r > 0.0);
+        if !(b == 0.0 && c == 0.0 && a > 0.0 && d > 0.0 && (!round || (a - d).abs() <= 1e-5 * a)) {
+            return None;
+        }
+        let theirs = Clip { shape: self.from_outside(outer, outer.shape), radii: outer.radii.map(|r| r * a), xf: self.xf, ..*outer };
+        let shape = intersect(self.shape, theirs.shape);
+        if shape[2] <= 0.0 || shape[3] <= 0.0 {
+            return Some(Clip { shape, radii: [0.0; 4], ..self });
+        }
+        // What is left of a clip's corner at the corner `at` of `shape`:
+        // nothing, all of it (its reach), or too little to say.
+        let left = |clip: &Clip, at: usize, p: [f32; 2]| -> Option<f32> {
+            let reach = corner_reach(clip.radii[at], [clip.shape[2] * 0.5, clip.shape[3] * 0.5], clip.squircle);
+            let own = corners(clip.shape)[at];
+            let [dx, dy] = [(p[0] - own[0]).abs(), (p[1] - own[1]).abs()];
+            if reach <= 0.0 || dx >= reach || dy >= reach || (dx > SAME || dy > SAME) && clip.in_shape(p, SAME) {
+                Some(0.0)
+            } else {
+                (dx <= SAME && dy <= SAME).then_some(reach)
+            }
+        };
+        let mut reaches = [0.0f32; 4];
+        let mut squircle = None;
+        for (at, &p) in corners(shape).iter().enumerate() {
+            for clip in [&self, &theirs] {
+                let reach = match left(clip, at, p) {
+                    Some(reach) => reach,
+                    // Inside the other's corner: the arc of a round corner
+                    // that a rounder one around it does not touch.
+                    None if std::ptr::eq(clip, &theirs) && !self.squircle && !theirs.squircle && reaches[at] > 0.0 => {
+                        let (r, big) = (reaches[at], corner_reach(theirs.radii[at], [theirs.shape[2] * 0.5, theirs.shape[3] * 0.5], false));
+                        let own = corners(theirs.shape)[at];
+                        let off = ((p[0] - own[0]).abs() + r - big).hypot((p[1] - own[1]).abs() + r - big);
+                        if off + r > big + SAME {
+                            return None;
+                        }
+                        0.0
+                    }
+                    None => return None,
+                };
+                if reach > 0.0 {
+                    if squircle.is_some_and(|s| s != clip.squircle) {
+                        return None;
+                    }
+                    squircle = Some(clip.squircle);
+                    reaches[at] = reaches[at].max(reach);
+                }
+            }
+        }
+        // A corner that reached this far in its own box reaches as far in
+        // this one only if there is room.
+        if reaches.iter().any(|&r| r > shape[2].min(shape[3]) * 0.5 + SAME) {
+            return None;
+        }
+        let squircle = squircle.unwrap_or(false);
+        let radii = reaches.map(|r| if squircle { r / SQUIRCLE_REACH } else { r });
+        Some(Clip { shape, radii, squircle, ..self })
+    }
+
+    /// Whether a point in the clip's layout space is in its shape, or not
+    /// further than `slack` out of it.
+    fn in_shape(&self, [x, y]: [f32; 2], slack: f32) -> bool {
+        let half = [self.shape[2] * 0.5, self.shape[3] * 0.5];
+        shape_distance([x - self.shape[0] - half[0], y - self.shape[1] - half[1]], half, self.radii, self.squircle) <= slack
     }
 
     /// The clip's bounding box on the target.
@@ -182,13 +326,49 @@ impl Clip {
         rect[0] < b[0] + b[2] && rect[0] + rect[2] > b[0] && rect[1] < b[1] + b[3] && rect[1] + rect[3] > b[1]
     }
 
-    /// Whether a target-space point is inside the clip's shape.
+    /// Whether a target-space point is inside the clip's own shape and its
+    /// box. The corners of the clips around it are [`Clip::contains_in`]'s
+    /// to ask.
     pub fn contains(&self, x: f32, y: f32) -> bool {
-        let [lx, ly] = self.xf.inverse().apply([x, y]);
-        let half = [self.rect[2] * 0.5, self.rect[3] * 0.5];
-        let p = [lx - self.rect[0] - half[0], ly - self.rect[1] - half[1]];
-        shape_distance(p, half, self.radii, self.squircle) <= 0.0
+        let p = self.xf.inverse().apply([x, y]);
+        let [left, top, w, h] = self.rect;
+        p[0] >= left && p[0] <= left + w && p[1] >= top && p[1] <= top + h && self.in_shape(p, 0.0)
     }
+
+    /// Whether all of `rect` (target space) is inside the clip and nothing
+    /// around it cuts more: drawn with it or without, it looks the same.
+    pub fn leaves_whole(&self, [x, y, w, h]: [f32; 4]) -> bool {
+        let back = self.xf.inverse();
+        let [left, top, width, height] = self.rect;
+        self.outer == 0
+            && [[x, y], [x + w, y], [x + w, y + h], [x, y + h]].iter().all(|&corner| {
+                let p = back.apply(corner);
+                let within = |at: f32, from: f32, size: f32| at >= from - SAME && at <= from + size + SAME;
+                within(p[0], left, width) && within(p[1], top, height) && self.in_shape(p, SAME)
+            })
+    }
+
+    /// Whether a target-space point is inside the clip and every clip
+    /// around it (`clips` is the scene's).
+    pub fn contains_in(&self, clips: &[Clip], x: f32, y: f32) -> bool {
+        let mut clip = *self;
+        loop {
+            if !clip.contains(x, y) {
+                return false;
+            }
+            match clip.outer.checked_sub(1).and_then(|at| clips.get(at as usize)) {
+                Some(outer) => clip = *outer,
+                None => return true,
+            }
+        }
+    }
+}
+
+fn intersect(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    let [x0, y0] = [a[0].max(b[0]), a[1].max(b[1])];
+    let x1 = (a[0] + a[2]).min(b[0] + b[2]);
+    let y1 = (a[1] + a[3]).min(b[1] + b[3]);
+    [x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)]
 }
 
 /// Where a gradient runs, in the primitive's layout space, ready to draw.
@@ -379,7 +559,8 @@ pub struct Text {
     /// entry `i`); a glyph run with style `i + 1` is drawn in it.
     pub inks: Span,
     /// Fade the glyphs out from full at `[0]` to none at `[1]` (x, layout
-    /// space, before `xf`): a line running past its box's end.
+    /// space, before `xf`): a line running past its box's end, which is the
+    /// left one if it reads from right to left.
     pub fade: Option<[f32; 2]>,
 }
 
@@ -515,8 +696,32 @@ pub enum Prim {
     EndLayer,
 }
 
+impl Prim {
+    pub(crate) fn clip_mut(&mut self) -> Option<&mut Option<Clip>> {
+        match self {
+            Prim::Quad(p) => Some(&mut p.clip),
+            Prim::Text(p) => Some(&mut p.clip),
+            Prim::Picture(p) => Some(&mut p.clip),
+            Prim::Texture(p) => Some(&mut p.clip),
+            Prim::Vector(p) => Some(&mut p.clip),
+            Prim::Layer(_) | Prim::EndLayer => None,
+        }
+    }
+
+    pub(crate) fn clip(&self) -> Option<Clip> {
+        match self {
+            Prim::Quad(p) => p.clip,
+            Prim::Text(p) => p.clip,
+            Prim::Picture(p) => p.clip,
+            Prim::Texture(p) => p.clip,
+            Prim::Vector(p) => p.clip,
+            Prim::Layer(_) | Prim::EndLayer => None,
+        }
+    }
+}
+
 /// Primitives in paint order: later ones draw over earlier ones. Gradient
-/// stops and shadows live in arenas the primitives point into, so a frame
+/// stops, shadows and outer clips live in arenas the primitives point into, so a frame
 /// allocates nothing per element once the vectors have grown.
 /// Two scenes are equal when they would draw the same pixels (given the
 /// same host textures): what [`Ui::changed`](crate::Ui::changed) compares.
@@ -527,6 +732,9 @@ pub struct Scene {
     pub shadows: Vec<ShadowFx>,
     /// Span colors of rich text, non-linear sRGB, premultiplied.
     pub inks: Vec<[f32; 4]>,
+    /// Clips around clips, named by [`Clip::outer`]. Each comes before what
+    /// it is around.
+    pub clips: Vec<Clip>,
 }
 
 impl Scene {
@@ -535,31 +743,35 @@ impl Scene {
         self.stops.clear();
         self.shadows.clear();
         self.inks.clear();
+        self.clips.clear();
     }
 
     /// Draw `other` over this: its primitives after these, with what
     /// they take from its arenas moved into these.
     pub fn append(&mut self, other: &Scene) {
         let shift = |span: Span, by: usize| Span { start: span.start + by as u32, ..span };
-        let (stops, shadows, inks) = (self.stops.len(), self.shadows.len(), self.inks.len());
+        let (stops, shadows, inks, clips) = (self.stops.len(), self.shadows.len(), self.inks.len(), self.clips.len() as u32);
+        let clipped = |clip: Clip| Clip { outer: if clip.outer == 0 { 0 } else { clip.outer + clips }, ..clip };
         self.stops.extend_from_slice(&other.stops);
         self.shadows.extend_from_slice(&other.shadows);
         self.inks.extend_from_slice(&other.inks);
-        self.prims.extend(other.prims.iter().map(|prim| match prim {
-            Prim::Quad(quad) => {
-                let mut quad = *quad;
-                quad.shadows = shift(quad.shadows, shadows);
-                for gradient in [&mut quad.gradient, &mut quad.border_gradient].into_iter().flatten() {
-                    gradient.stops = shift(gradient.stops, stops);
+        self.clips.extend(other.clips.iter().copied().map(clipped));
+        self.prims.extend(other.prims.iter().map(|prim| {
+            let mut prim = prim.clone();
+            match &mut prim {
+                Prim::Quad(quad) => {
+                    quad.shadows = shift(quad.shadows, shadows);
+                    for gradient in [&mut quad.gradient, &mut quad.border_gradient].into_iter().flatten() {
+                        gradient.stops = shift(gradient.stops, stops);
+                    }
                 }
-                Prim::Quad(quad)
+                Prim::Text(text) => text.inks = shift(text.inks, inks),
+                _ => {}
             }
-            Prim::Text(text) => {
-                let mut text = text.clone();
-                text.inks = shift(text.inks, inks);
-                Prim::Text(text)
+            if let Some(clip) = prim.clip_mut() {
+                *clip = clip.map(clipped);
             }
-            other => other.clone(),
+            prim
         }));
     }
 
@@ -611,11 +823,15 @@ fn wave(t: f32) -> crate::vector::Icon {
             .or_insert_with(|| {
                 let t = key as f32 / 64.0;
                 let (p, mid) = (6.0 * t, 1.5 * t);
-                // A quadratic's middle reaches half way to its control.
+                // A quadratic's middle reaches half way to its control. It
+                // goes on past both ends of the view: a stroke's own ends
+                // are cut across the slope, not straight down.
                 let path = crate::vector::Path::new()
-                    .move_to(0.0, mid)
+                    .move_to(-p / 2.0, mid)
+                    .quad_to(-p / 4.0, mid + 2.0 * t, 0.0, mid)
                     .quad_to(p / 4.0, mid - 2.0 * t, p / 2.0, mid)
-                    .quad_to(3.0 * p / 4.0, mid + 2.0 * t, p, mid);
+                    .quad_to(3.0 * p / 4.0, mid + 2.0 * t, p, mid)
+                    .quad_to(5.0 * p / 4.0, mid - 2.0 * t, 3.0 * p / 2.0, mid);
                 let shape = path.stroke(t).draw(crate::vector::Draw::Stroke {
                     width: t,
                     cap: crate::vector::Cap::Butt,
@@ -665,7 +881,7 @@ pub(crate) fn push_line(scene: &mut Scene, rect: [f32; 4], style: crate::text::L
             while at < w {
                 let tile = [x + at, top, p, h];
                 // The last tile is cut to the line's end.
-                let clip = if at + p > w { Some(Clip { rect: [x, top, w, h], radii: [0.0; 4], squircle: false, xf }.within(clip)) } else { clip };
+                let clip = if at + p > w { Some(Clip::new([x, top, w, h], [0.0; 4], false, xf).within(clip, &mut scene.clips)) } else { clip };
                 scene.prims.push(Prim::Vector(VectorDraw { rect: tile, icon: icon.clone(), color, clip, xf }));
                 at += p;
             }

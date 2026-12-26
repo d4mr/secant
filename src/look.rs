@@ -242,6 +242,60 @@ pub(crate) fn encode(look: &Look, theme: &Theme, under: Under, out: &mut Vec<f32
     ]);
 }
 
+/// The color `t` of the way from `a` to `b`, in Oklab. One that is clear
+/// has no color of its own to mix in.
+pub(crate) fn mix(a: Resolved, b: Resolved, t: f32) -> Resolved {
+    if t <= 0.0 {
+        return a;
+    }
+    if t >= 1.0 {
+        return b;
+    }
+    let from = if a.alpha <= 0.0 { b.color } else { a.color }.to_oklab();
+    let to = if b.alpha <= 0.0 { a.color } else { b.color }.to_oklab();
+    let mix = |a: f32, b: f32| a + (b - a) * t;
+    Resolved { color: Oklch::from_oklab(mix(from.0, to.0), mix(from.1, to.1), mix(from.2, to.2)), alpha: mix(a.alpha, b.alpha), srgb: None }
+}
+
+fn fill_len(fill: &Fill) -> usize {
+    match fill {
+        Fill::Paint(_) => 4,
+        Fill::Gradient(gradient) => 4 + 5 * gradient.stops.len().min(MAX_STOPS),
+    }
+}
+
+/// Put what live values say into a look's numbers, over what its spring has
+/// them at.
+pub(crate) fn drive(look: &Look, moved: &crate::live::Moved, fill: Option<Resolved>, values: &mut [f32], colors: &mut Vec<u32>) {
+    let radii = fill_len(&look.fill);
+    if let (Some(fill), Fill::Paint(_)) = (fill, &look.fill) {
+        let (l, a, b) = fill.color.to_oklab();
+        values[..4].copy_from_slice(&[l, a, b, fill.alpha]);
+        // The exact sRGB beside it was the other color's.
+        if colors.get(1) == Some(&EXACT) {
+            colors.drain(1..5);
+        }
+        if let Some(rgb) = fill.srgb {
+            colors.splice(1..1, [EXACT, rgb[0].to_bits(), rgb[1].to_bits(), rgb[2].to_bits()]);
+        }
+    }
+    if let Some(radius) = moved.radius {
+        values[radii..radii + 4].fill(radius);
+    }
+    if let (Some(blur), Some(_)) = (moved.blur, &look.backdrop) {
+        let border = look.border.as_ref().map_or(0, |border| 4 + fill_len(&border.fill));
+        values[radii + 4 + border + 8 * look.shadows.len()] = blur;
+    }
+    let tail = values.len() - 8;
+    let [opacity, x, y, sx, sy, turn, ..] = &mut values[tail..] else { return };
+    *opacity *= moved.opacity;
+    *x += moved.translate[0];
+    *y += moved.translate[1];
+    *sx *= moved.scale[0];
+    *sy *= moved.scale[1];
+    *turn += moved.rotate;
+}
+
 /// Reads the numbers back in [`encode`]'s order.
 pub(crate) struct Reader<'a> {
     values: &'a [f32],

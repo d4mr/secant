@@ -102,11 +102,9 @@ cargo test -p secant-editor --release --test markdown_perf -- --ignored --nocapt
 
 ## Limits
 
-- The editor does not draw a composition while an input method is composing. It
-  inserts the text when it is committed.
 - Folds follow indentation and brackets, not a syntax tree.
 - Lines wrap at a column, not at a width in points.
 - Opening a file scrolled to the middle lexes everything above it.
 - Markdown shows images as placeholders and raw HTML as text. It has no footnotes
-  or math, and it wraps prose from left to right only.
+  or math, and it lays out lists and quotes from the left only.
 - Shell integration has tests for zsh and bash, not for fish.

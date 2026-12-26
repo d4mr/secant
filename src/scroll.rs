@@ -11,6 +11,8 @@ use crate::pointer::ScrollDelta;
 use crate::motion::{Spring, Sprung};
 use crate::ui::Ui;
 
+pub(crate) mod touch;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Axis {
     X,
@@ -84,6 +86,7 @@ pub(crate) struct ScrollArea {
     pub(crate) label: Option<String>,
     pub(crate) state: ScrollState,
     pub(crate) viewport: f32,
+    pub(crate) motion: crate::gesture::ScrollMotion,
 }
 
 /// What a view last read of a scroll container: a change to it builds the
@@ -97,6 +100,7 @@ pub(crate) struct ScrollRead {
 pub(crate) enum ScrollWatch {
     State(Option<ScrollState>),
     Edges(Option<ScrollEdges>),
+    Motion(crate::gesture::ScrollMotion),
     Window { origin: Option<(f32, f32)>, overscan: f32 },
 }
 
@@ -105,6 +109,7 @@ impl ScrollRead {
         match self.watch {
             ScrollWatch::State(seen) => seen == area.map(|a| a.state),
             ScrollWatch::Edges(seen) => seen == area.map(|a| a.state.edges()),
+            ScrollWatch::Motion(seen) => seen == area.map(|a| a.motion).unwrap_or_default(),
             ScrollWatch::Window { origin, overscan } => match (origin, area) {
                 (Some((offset, viewport)), Some(a)) => {
                     viewport == a.viewport && (offset - a.state.offset).abs() <= overscan * 0.5
@@ -134,6 +139,11 @@ pub(crate) struct Scroller {
     rested_at: f32,
     /// The pointer is over its scrollbar, or dragging it: it stays shown.
     pub(crate) pinned: bool,
+    /// What a finger on a touch screen left it doing.
+    pub(crate) momentum: touch::Momentum,
+    /// Room past the content's end, for what covers the viewport's (the
+    /// software keyboard).
+    pub(crate) room: f32,
 }
 
 fn band(x: f32, d: f32) -> f32 {
@@ -158,7 +168,77 @@ impl Scroller {
     }
 
     pub(crate) fn max(&self) -> f32 {
-        (self.content[self.index()] - self.viewport[self.index()]).max(0.0)
+        (self.content[self.index()] - self.viewport[self.index()]).max(0.0) + self.room
+    }
+
+    /// A scroller at `path` for content that is not elements: made if there
+    /// is none, and told its size.
+    pub(crate) fn fit(all: &mut std::collections::HashMap<String, Scroller>, path: &str, axis: Axis, viewport: [f32; 2], content: [f32; 2], build: u64) {
+        if all.get(path).is_none_or(|scroller| scroller.axis != axis) {
+            all.insert(path.to_string(), Scroller::new(axis, content, viewport, build));
+        }
+        let scroller = all.get_mut(path).expect("there now");
+        let held = scroller.touching || scroller.out_of_bounds();
+        (scroller.viewport, scroller.content, scroller.seen) = (viewport, content, build);
+        if !held {
+            scroller.offset.value = scroller.clamp(scroller.offset.value);
+        }
+    }
+
+    fn new(axis: Axis, content: [f32; 2], viewport: [f32; 2], build: u64) -> Scroller {
+        Scroller {
+            axis,
+            offset: Sprung::at(0.0),
+            raw: 0.0,
+            content,
+            viewport,
+            touching: false,
+            bounced: false,
+            target: None,
+            seen: build,
+            rest: BAR_HOLD + BAR_FADE + 1.0,
+            rested_at: 0.0,
+            pinned: false,
+            momentum: Default::default(),
+            room: 0.0,
+        }
+    }
+
+    /// Be at `offset` now: something other than a finger moved the content.
+    pub(crate) fn put(&mut self, offset: f32) {
+        self.touching = false;
+        self.target = None;
+        self.momentum.asked();
+        self.offset = Sprung::at(self.clamp(offset));
+        self.raw = self.offset.value;
+    }
+
+    /// As much room past the end; content that stood in it comes back with
+    /// what goes away.
+    pub(crate) fn make_room(&mut self, room: f32) {
+        self.room = room;
+        if !self.touching && self.offset.value > self.max() {
+            self.offset = Sprung::at(self.max());
+            self.raw = self.offset.value;
+        }
+        if let Some(target) = self.target {
+            self.target = Some(self.clamp(target));
+        }
+    }
+
+    /// Scroll on by `by`, at once or by a spring, as far as it goes: how far
+    /// that is.
+    pub(crate) fn reveal(&mut self, by: f32, at_once: bool) -> f32 {
+        let from = self.offset.value;
+        let to = self.clamp(from + by);
+        if at_once {
+            self.put(to);
+        } else if (to - self.target.unwrap_or(from)).abs() > 0.05 {
+            self.touching = false;
+            self.momentum.asked();
+            self.target = Some(to);
+        }
+        to - from
     }
 
     fn clamp(&self, offset: f32) -> f32 {
@@ -204,6 +284,7 @@ impl Scroller {
     }
 
     fn apply(&mut self, delta: f32, precise: bool, phase: ScrollPhase) {
+        self.momentum.device(phase);
         match phase {
             ScrollPhase::Wheel if !precise => {
                 let from = self.target.unwrap_or(self.offset.value);
@@ -306,6 +387,9 @@ impl Scroller {
         if self.touching {
             return false;
         }
+        if let Some(moving) = self.glide(dt) {
+            return moving;
+        }
         if let Some(target) = self.target {
             let moving = self.offset.step(target, GLIDE, dt, 0.1);
             if !moving {
@@ -359,20 +443,7 @@ impl Ui {
                 (extent[index][0] + node.padding[2]).max(viewport[0]),
                 (extent[index][1] + node.padding[3]).max(viewport[1]),
             ];
-            let scroller = self.scrolls.entry(node.path.clone()).or_insert_with(|| Scroller {
-                axis,
-                offset: Sprung::at(0.0),
-                raw: 0.0,
-                content,
-                viewport,
-                touching: false,
-                bounced: false,
-                target: None,
-                seen: build,
-                rest: BAR_HOLD + BAR_FADE + 1.0,
-                rested_at: 0.0,
-                pinned: false,
-            });
+            let scroller = self.scrolls.entry(node.path.clone()).or_insert_with(|| Scroller::new(axis, content, viewport, build));
             let pulled = scroller.touching || scroller.out_of_bounds();
             scroller.axis = axis;
             scroller.content = content;
@@ -409,7 +480,7 @@ impl Ui {
             .iter()
             .filter_map(|node| {
                 let scroller = scrolls.get(&node.path).filter(|_| node.scroll.is_some())?;
-                Some(ScrollArea { path: node.path.clone(), label: node.label.clone(), state: scroller.state(), viewport: scroller.viewport[scroller.index()] })
+                Some(ScrollArea { path: node.path.clone(), label: node.label.clone(), state: scroller.state(), viewport: scroller.viewport[scroller.index()], motion: scroller.motion() })
             })
             .collect();
     }
@@ -432,6 +503,7 @@ impl Ui {
         for area in &mut self.store.scroll_areas {
             if let Some(scroller) = self.scrolls.get(&area.path) {
                 area.state = scroller.state();
+                area.motion = scroller.motion();
             }
         }
     }
@@ -516,6 +588,7 @@ impl Ui {
             moving |= scroller.advance(dt);
             moving |= scroller.rest_after(dt);
         }
+        self.pass_throws_on();
         moving
     }
 
@@ -600,7 +673,7 @@ impl Ui {
                 }
                 continue;
             }
-            if node.scroll.is_some_and(|axis| latched.is_some() || any || axis == wanted) {
+            if node.scrolls_along().is_some_and(|axis| latched.is_some() || any || axis == wanted) {
                 let delta = -if wanted == Axis::X { dx } else { dy };
                 let moves = any || self.scrolls.get(&node.path).is_none_or(|s| s.can_move(delta));
                 if moves {
@@ -720,6 +793,7 @@ impl Ui {
                     let wanted = scroller.clamp(wanted);
                     if (wanted - scroller.offset.value).abs() > 0.05 {
                         scroller.touching = false;
+                        scroller.momentum.asked();
                         scroller.target = Some(wanted);
                         self.animating = true;
                     }
@@ -828,6 +902,7 @@ impl Ui {
             return false;
         }
         scroller.touching = false;
+        scroller.momentum.asked();
         scroller.target = Some(wanted);
         self.animating = true;
         true
