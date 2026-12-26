@@ -1497,6 +1497,11 @@ impl El {
     /// click zooms it. Only declared areas move a window: a press anywhere
     /// else, handled or not, never does. Hosts ask
     /// [`Ui::window_drag_at`](crate::Ui::window_drag_at).
+    ///
+    /// On a single-line [`field`](crate::field()) the bare area is what lies
+    /// past its text, and only while it has the focus: for a launcher or a
+    /// palette whose field is all there is to hold it by. Its text still
+    /// takes the caret and selects, and a press focuses it as ever.
     pub fn window_drag(mut self) -> Self {
         self.window_drag = true;
         self

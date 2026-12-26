@@ -513,6 +513,34 @@ fn only_declared_bare_areas_move_the_window() {
     assert!(!ui.window_drag_at(150.0, 250.0), "bare surface nobody declared");
 }
 
+/// A declared field keeps its text to itself and gives the rest away, once
+/// it has the focus: before, any press on it is there to focus it.
+#[test]
+fn a_declared_field_moves_the_window_past_its_text() {
+    let mut ui = ui(|cx| {
+        let words = cx.state("words", String::new);
+        let plain = cx.state("plain", String::new);
+        column()
+            .size(W, H)
+            .child(field(words).key("held").label("held").fill_width().height(40.0).placeholder("Search for anything").window_drag())
+            .child(field(plain).key("plain").label("plain").fill_width().height(40.0))
+    });
+    ui.frame(W, H, 0.0);
+    assert!(!ui.window_drag_at(250.0, 20.0), "not focused: the press is for the field");
+    ui.focus_key("held");
+    ui.frame(W, H, 0.0);
+    assert!(ui.window_drag_at(4.0, 20.0) && ui.window_drag_at(250.0, 20.0), "a placeholder is not text");
+    assert_eq!(ui.cursor_at(250.0, 20.0), Cursor::Default);
+    ui.input(Input::Commit { text: "some words".into() });
+    ui.frame(W, H, 0.0);
+    assert!(!ui.window_drag_at(20.0, 20.0), "on the text");
+    assert_eq!(ui.cursor_at(20.0, 20.0), Cursor::Text);
+    assert!(ui.window_drag_at(250.0, 20.0), "past it");
+    ui.focus_key("plain");
+    ui.frame(W, H, 0.0);
+    assert!(!ui.window_drag_at(250.0, 60.0), "a field nobody declared");
+}
+
 /// A click into a field takes the down (it focuses and places the caret)
 /// and leaves the release to the host, even
 /// inside a pressable card (the field is nearer); a button takes both.

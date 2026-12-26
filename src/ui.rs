@@ -4132,7 +4132,8 @@ impl Ui {
     /// element declared [`El::window_drag`](crate::El::window_drag) before
     /// reaching anything that takes the pointer (a press, a pointer
     /// handler, a drag or drop, a field, text, a sortable list's item, a
-    /// focusable control).
+    /// focusable control). A focused field that is itself declared takes
+    /// only the presses on its text.
     pub fn window_drag_at(&self, x: f32, y: f32) -> bool {
         let takes = |node: &Node| {
             node.on_press.is_some()
@@ -4144,7 +4145,7 @@ impl Ui {
                 || node.parent.is_some_and(|p| self.nodes[p].pointer.sort.is_some())
         };
         let found = self.hit(x, y, |node, _| node.window_drag || takes(node));
-        found.is_some_and(|index| self.nodes[index].window_drag && !takes(&self.nodes[index]))
+        found.is_some_and(|index| self.nodes[index].window_drag && (self.past_text(index, x, y) || !takes(&self.nodes[index])))
     }
 
     /// Last pointer location in UI points, or None after a pointer leave.
@@ -4181,6 +4182,9 @@ impl Ui {
         let Some((x, y)) = point else { return Cursor::Default };
         let mut at = self.hit(x, y, |_, _| true);
         while let Some(index) = at {
+            if self.nodes[index].window_drag && self.past_text(index, x, y) {
+                return Cursor::Default;
+            }
             if let Some(cursor) = self.nodes[index].cursor {
                 return if native_only && !self.nodes[index].native_cursor { Cursor::Default } else { cursor };
             }

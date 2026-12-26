@@ -952,6 +952,27 @@ impl Ui {
         });
     }
 
+    /// Whether `(x, y)` is on the focused single-line field at `index`, but
+    /// beside its text: with a little room, so that a press meant for the
+    /// last letter is not taken for one on nothing.
+    pub(crate) fn past_text(&self, index: usize, x: f32, y: f32) -> bool {
+        const ROOM: f32 = 12.0;
+        let node = &self.nodes[index];
+        if node.field.is_none() || self.focused.as_deref() != Some(node.path.as_str()) {
+            return false;
+        }
+        let (Some(editor), Some(painted)) = (self.editors.get(&node.path), self.painted.get(index)) else { return false };
+        if editor.multiline || editor.editor.raw_compose().is_some() {
+            return false;
+        }
+        if editor.editor.raw_text().is_empty() {
+            return true;
+        }
+        let Some(line) = editor.editor.try_layout().and_then(|layout| layout.lines().next()) else { return false };
+        let (from, (at, _)) = (line.metrics().offset, editor.local(content_rect(painted.rect, node.padding), x, y));
+        at < from - ROOM || at > from + line.metrics().advance + ROOM
+    }
+
     /// The pointer moved while pressed in a field: extend the selection.
     pub(crate) fn drag_to(&mut self, x: f32, y: f32) {
         let Some(path) = self.drag.clone() else { return };
