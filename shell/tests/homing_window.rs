@@ -62,7 +62,7 @@ fn main() {
         if (dx, dy) == (150.0, 90.0) {
             script = script.capture_with_margin(shot("held"), MARGIN);
         } else if (dx, dy) == (-143.0, 0.0) {
-            script = script.capture_with_margin(shot("caught"), MARGIN);
+            script = script.capture_with_margin(shot("caught"), MARGIN).frames(120).capture_with_margin(shot("settled"), MARGIN);
         }
         script = script.release().frames(50);
         if (dx, dy) == (150.0, 90.0) {
@@ -85,26 +85,60 @@ fn main() {
         println!("{} {what}: {:?}, expected {away:?}", if ok { "ok  " } else { "FAIL" }, left.get(i));
         failures += !ok as u32;
     }
-    // Home's left side, 150 points left of where it is held, above and below
-    // the window: how much lighter its dashes are than what is around them.
-    let line = |name: &str| -> f32 {
+    // A capture's pixels, red, green and blue, by points from its top-left.
+    let pixels = |name: &str| {
         let decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(shot(name)).expect("captured")));
         let mut reader = decoder.read_info().expect("a PNG");
-        let mut pixels = vec![0; reader.output_buffer_size().expect("a size")];
-        let info = reader.next_frame(&mut pixels).expect("a frame");
-        let (across, scale) = (info.color_type.samples(), info.width as f64 / (480.0 + 2.0 * MARGIN));
-        let column = |x: f64| -> Vec<f32> {
-            let x = (x * scale) as usize;
-            (0..info.height as usize).map(|y| pixels[y * info.line_size + x * across + 1] as f32).collect()
+        let mut bytes = vec![0; reader.output_buffer_size().expect("a size")];
+        let info = reader.next_frame(&mut bytes).expect("a frame");
+        let scale = info.width as f64 / (480.0 + 2.0 * MARGIN);
+        let at = move |x: i64, y: i64| -> [f32; 3] {
+            let from = y as usize * info.line_size + x as usize * info.color_type.samples();
+            [0, 1, 2].map(|i| bytes[from + i] as f32)
         };
-        let (on, beside) = (column(MARGIN - 150.0 - 1.0), column(MARGIN - 150.0 - 8.0));
-        let mut over: Vec<f32> = on.iter().zip(&beside).map(|(on, beside)| on - beside).collect();
-        over.sort_by(f32::total_cmp);
-        over[over.len() * 4 / 5]
+        (at, scale, info.height as i64)
     };
-    let (held, gone) = (line("held"), line("left"));
-    let ok = held > 20.0 && gone.abs() < 3.0;
-    println!("{} home's side is drawn while held ({held:+.0} levels) and not after ({gone:+.0})", if ok { "ok  " } else { "FAIL" });
+    // Home's left side: how much greener and bluer its dashes are than what
+    // is beside them. It is `away` points left of the window.
+    let line = |name: &str, away: f64| -> [f32; 2] {
+        let (at, scale, height) = pixels(name);
+        let x = ((MARGIN - away) * scale) as i64 - 2;
+        [1, 2].map(|part| {
+            let mut over: Vec<f32> = (0..height).map(|y| at(x, y)[part] - at(x - 12, y)[part]).collect();
+            over.sort_by(f32::total_cmp);
+            over[over.len() * 4 / 5]
+        })
+    };
+    let (held, caught, gone) = (line("held", 150.0), line("caught", 0.0), line("left", 150.0));
+    for (ok, what) in [
+        (held[0] > 12.0, format!("home's side is drawn while held: {held:?} levels of green and blue")),
+        ((held[1] - held[0]).abs() < 4.0, "and is grey".into()),
+        (caught[1] - caught[0] > 20.0, format!("it lights up when it catches: {caught:?}")),
+        (gone[0].abs() < 3.0, format!("it is gone once let go: {gone:?}")),
+    ] {
+        println!("{} {what}", if ok { "ok  " } else { "FAIL" });
+        failures += !ok as u32;
+    }
+    // Where home's side and top cross, 90 points above the window: a plus,
+    // all of one color, with nothing in its corners.
+    let (at, scale, _) = pixels("settled");
+    let (wide, arm) = ((1.5 * scale).round() as i64, (2.5 * scale).round() as i64);
+    let (x, y) = ((MARGIN * scale) as i64 - wide, ((MARGIN - 90.0) * scale) as i64 - wide);
+    let ground = at(x - 12, y - 12)[1];
+    let mut wrong = Vec::new();
+    for dy in -arm - 1..=wide + arm {
+        for dx in -arm - 1..=wide + arm {
+            let (over, down) = ((0..wide).contains(&dx), (0..wide).contains(&dy));
+            let reaches = |d: i64| (-arm..wide + arm).contains(&d);
+            let plus = over && reaches(dy) || down && reaches(dx);
+            let seen = at(x + dx, y + dy)[1] - ground;
+            if (seen - if plus { at(x, y)[1] - ground } else { 0.0 }).abs() > 3.0 {
+                wrong.push((dx, dy, seen));
+            }
+        }
+    }
+    let ok = wrong.is_empty() && at(x, y)[1] - ground > 12.0;
+    println!("{} the lines cross in an even plus; not of it: {wrong:?}", if ok { "ok  " } else { "FAIL" });
     failures += !ok as u32;
     if failures == 0 && std::env::var_os("SECANT_KEEP_SHOTS").is_none() {
         let _ = std::fs::remove_dir_all(&dir);
