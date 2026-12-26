@@ -2163,8 +2163,8 @@ impl Ui {
         // and for a host to take a reader where a handler said.
         self.animating = moving || !self.said.is_empty() || self.store.read_from.is_some();
         self.repaint = false;
-        if rebuilt {
-            // The tree under the pointer may have changed without it moving.
+        if self.scrolled() | rebuilt {
+            // What is under the pointer may have changed without it moving.
             self.update_hover();
         }
         self.times.total = started.elapsed();

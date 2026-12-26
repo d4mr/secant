@@ -137,6 +137,8 @@ pub(crate) struct Scroller {
     /// scrollbar shows while this is young.
     rest: f32,
     rested_at: f32,
+    /// Where it was when what is under the pointer was last looked up.
+    hovered_at: f32,
     /// The pointer is over its scrollbar, or dragging it: it stays shown.
     pub(crate) pinned: bool,
     /// What a finger on a touch screen left it doing.
@@ -198,6 +200,7 @@ impl Scroller {
             seen: build,
             rest: BAR_HOLD + BAR_FADE + 1.0,
             rested_at: 0.0,
+            hovered_at: 0.0,
             pinned: false,
             momentum: Default::default(),
             room: 0.0,
@@ -580,6 +583,15 @@ impl Ui {
     /// The time until the first scrollbar that holds still starts to fade.
     pub(crate) fn bars_fade_in(&self) -> Option<f32> {
         self.scrolls.values().filter_map(Scroller::fades_in).min_by(f32::total_cmp)
+    }
+
+    /// Whether anything has scrolled since this was last asked, by input or
+    /// by itself: other things may be under a still pointer now.
+    pub(crate) fn scrolled(&mut self) -> bool {
+        self.scrolls.values_mut().fold(false, |any, scroller| {
+            let now = scroller.offset.value;
+            any | (std::mem::replace(&mut scroller.hovered_at, now) != now)
+        })
     }
 
     pub(crate) fn advance_scrolls(&mut self, dt: f32) -> bool {
