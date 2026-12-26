@@ -148,6 +148,7 @@ pub enum AppearanceMode {
 pub(crate) type KeyHook = Rc<dyn Fn(&mut Host, KeyPress) -> Handled>;
 pub(crate) type Setup = Box<dyn FnOnce(&mut Ui)>;
 pub(crate) type ShowHook = Rc<dyn Fn(&mut Host)>;
+pub(crate) type MovedHook = Rc<dyn Fn(&mut Host, (f64, f64))>;
 pub(crate) type BenchMotion = Rc<dyn Fn(&mut Ui, f32)>;
 
 /// A window to open.
@@ -180,6 +181,9 @@ pub struct Window {
     pub(crate) panel: bool,
     pub(crate) remote: Option<Remote>,
     pub(crate) on_show: Option<ShowHook>,
+    pub(crate) homing: bool,
+    pub(crate) away: (f64, f64),
+    pub(crate) on_moved: Option<MovedHook>,
     pub(crate) bench_motion: Option<BenchMotion>,
 }
 
@@ -202,6 +206,9 @@ impl Window {
             panel: false,
             remote: None,
             on_show: None,
+            homing: false,
+            away: (0.0, 0.0),
+            on_moved: None,
             bench_motion: None,
         }
     }
@@ -326,6 +333,42 @@ impl Window {
         self
     }
 
+    /// Give the window a home: where it opens, [`at`](Window::at) its
+    /// position or a third of the way down the middle of the screen. Moved
+    /// by hand (by what the view declares, `El::window_drag`), it
+    ///
+    /// * shows dashed lines along its home's sides and top, stronger the
+    ///   nearer it is, and none far from it;
+    /// * takes the last few points home by itself, across and down each on
+    ///   its own, with a tap from a trackpad that can give one;
+    /// * goes home on a double click (rather than fill the screen), or on
+    ///   [`Host::go_home`] or [`Remote::go_home`].
+    ///
+    /// A [`panel`](Window::panel) comes up again as far from home as it was
+    /// left, on whichever screen, and always wholly on it. To keep that
+    /// from one run to the next, see [`on_moved`](Window::on_moved).
+    pub fn homing(mut self) -> Self {
+        self.homing = true;
+        self
+    }
+
+    /// Start this far from home, in points right and down: what
+    /// [`on_moved`](Window::on_moved) gave last time.
+    pub fn away(mut self, across: f64, down: f64) -> Self {
+        if across.is_finite() && down.is_finite() {
+            self.away = (across, down);
+        }
+        self
+    }
+
+    /// Run when a [`homing`](Window::homing) window is let go somewhere
+    /// else, or sent home, with how far from home it is now, in points
+    /// right and down.
+    pub fn on_moved(mut self, hook: impl Fn(&mut Host, (f64, f64)) + 'static) -> Self {
+        self.on_moved = Some(Rc::new(hook));
+        self
+    }
+
     /// Keys the UI did not use come here, with a handle to the window.
     pub fn on_key(mut self, hook: impl Fn(&mut Host, KeyPress) -> Handled + 'static) -> Self {
         self.on_key = Some(Rc::new(hook));
@@ -342,6 +385,7 @@ pub(crate) enum Command {
     /// See [`crate::remote::Ask::Show`].
     Show(Option<f64>),
     Hide,
+    GoHome,
 }
 
 /// A window, as hooks and scripts see it: its `Ui`, and requests to the
@@ -398,6 +442,11 @@ impl Host<'_> {
     pub fn hide(&mut self) {
         self.commands.push(Command::Hide);
     }
+
+    /// Put a [`homing`](Window::homing) window back where it came from.
+    pub fn go_home(&mut self) {
+        self.commands.push(Command::GoHome);
+    }
 }
 
 /// A key press: to the UI first, then, if it did not want it, to the
@@ -429,6 +478,17 @@ pub(crate) fn run_on_show(ui: &mut Ui, window: &Window, index: usize, dark: bool
         hook(&mut Host { ui, index, dark, material, commands: &mut commands });
     }
     commands.retain(|command| !matches!(command, Command::Show(_)));
+    commands
+}
+
+/// Tell a window's `on_moved` hook. Returns what it asked of the window.
+pub(crate) fn run_on_moved(ui: &mut Ui, window: &Window, index: usize, dark: bool, material: SystemMaterial) -> Vec<Command> {
+    let mut commands = Vec::new();
+    if let Some(hook) = window.on_moved.clone() {
+        hook(&mut Host { ui, index, dark, material, commands: &mut commands }, window.away);
+    }
+    // It has just gone there.
+    commands.retain(|command| !matches!(command, Command::GoHome));
     commands
 }
 

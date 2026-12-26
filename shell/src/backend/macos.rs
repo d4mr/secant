@@ -28,7 +28,7 @@ use objc2::{AnyThread, ClassType, DefinedClass, Message, MainThreadMarker, MainT
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication, NSApplicationActivationPolicy,
     NSApplicationDelegate, NSAutoresizingMaskOptions, NSBackingStoreType, NSColor, NSCursor, NSEvent,
-    NSEventModifierFlags, NSEventType, NSMenu, NSMenuItem, NSPanel, NSPasteboard, NSPasteboardTypeString, NSResponder,
+    NSEventModifierFlags, NSEventType, NSHapticFeedbackManager, NSHapticFeedbackPattern, NSHapticFeedbackPerformanceTime, NSHapticFeedbackPerformer, NSMenu, NSMenuItem, NSPanel, NSPasteboard, NSPasteboardTypeString, NSResponder,
     NSScreen, NSTextInputClient, NSTrackingArea, NSTrackingAreaOptions, NSView, NSVisualEffectBlendingMode,
     NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowAnimationBehavior, NSWindowButton, NSWindowCollectionBehavior, NSWindowDelegate,
     NSWindowStyleMask, NSWindowTitleVisibility,
@@ -43,12 +43,14 @@ use secant::gpu::{Image, Surface};
 use secant::prelude::*;
 use secant::{Clipboard, KeyPress, macos_input};
 
+use super::guides::Guides;
 use crate::frames::{FrameLog, FrameSample};
+use crate::home::Move;
 use crate::remote::Ask;
 use crate::script::{Driver, NativePointer, Outcome, Runner, Script};
 use crate::stage;
 use crate::window::{
-    AppearanceMode, Command, Host, SystemMaterial, Titlebar, Translucency, Window, apply_appearance, route_key, run_on_show,
+    AppearanceMode, Command, Host, SystemMaterial, Titlebar, Translucency, Window, apply_appearance, route_key, run_on_moved, run_on_show,
 };
 use crate::{Backend, Pane, Shell};
 
@@ -122,6 +124,9 @@ struct MacPane {
     up: bool,
     /// A panel drawing its first frame unseen, at launch.
     warming: bool,
+    /// In the person's hand: a [`Window::homing`] window being moved, and
+    /// where its window was when they took hold of it.
+    hand: Option<(Move, NSPoint)>,
 }
 
 /// The pacing benchmark's progress ([`crate::bench`]).
@@ -157,6 +162,8 @@ struct MacApp {
     /// What a script asked of a panel, done after its tick for the same
     /// reason.
     summons: Vec<(usize, Command)>,
+    /// Where home is, while a window is in hand.
+    guides: Option<Guides>,
     mtm: MainThreadMarker,
 }
 
@@ -304,7 +311,9 @@ define_class!(
 
         #[unsafe(method(mouseDragged:))]
         fn mouse_dragged(&self, event: &NSEvent) {
-            self.pointer(event, Pointer::Move);
+            if !move_window(self.ivars().index.get(), event) {
+                self.pointer(event, Pointer::Move);
+            }
         }
 
         #[unsafe(method(mouseExited:))]
@@ -314,6 +323,10 @@ define_class!(
 
         #[unsafe(method(mouseUp:))]
         fn mouse_up(&self, event: &NSEvent) {
+            let index = self.ivars().index.get();
+            // The last of the way there: moves are told of now and then.
+            move_window(index, event);
+            let_go(index);
             self.pointer(event, Pointer::Up);
         }
 
@@ -327,7 +340,13 @@ define_class!(
             // window drag follows the person's real pointer, and would carry
             // the window off the off-screen display onto their screen.
             let scripted = with_app(|app| app.script.is_some()).unwrap_or(true);
-            if drag && !scripted && let Some(window) = self.window() {
+            let index = self.ivars().index.get();
+            if drag && take_hold(index, event) {
+                if event.clickCount() == 2 {
+                    let_go(index);
+                    go_home(index);
+                }
+            } else if drag && !scripted && let Some(window) = self.window() {
                 if event.clickCount() == 2 {
                     window.performZoom(None);
                 } else {
@@ -1286,6 +1305,7 @@ fn apply_commands(index: usize, commands: Vec<Command>) {
             Command::Close => window.performClose(None),
             Command::Show(asked) => show_panel(index, asked),
             Command::Hide => hide_panel(index),
+            Command::GoHome => go_home(index),
         }
     }
 }
@@ -1369,6 +1389,7 @@ fn show_panel(index: usize, asked: Option<f64>) {
 
 /// Take a panel out of sight; the app in front has the keyboard again.
 fn hide_panel(index: usize) {
+    let_go(index);
     let window = with_pane(index, |pane, _| {
         if !pane.pane.window.panel || !std::mem::take(&mut pane.up) {
             return None;
@@ -1387,6 +1408,148 @@ fn hide_panel(index: usize) {
     }
 }
 
+/// Where the pointer is, as a point with y down from the primary screen's
+/// top. The person's is asked for now, not read from the event, whose place
+/// is in a window that has moved since. A script's is where it would be had
+/// the window stayed `from` where it was.
+fn pointer_now(event: &NSEvent, from: Option<NSPoint>) -> NSPoint {
+    match from {
+        None => NSEvent::mouseLocation(),
+        Some(from) => {
+            let at = event.locationInWindow();
+            NSPoint::new(from.x + at.x, from.y + at.y)
+        }
+    }
+}
+
+/// A press where the view lets its window be moved by: take hold of it, if
+/// it has a home. False when it has none, and moves as the system moves it.
+fn take_hold(index: usize, event: &NSEvent) -> bool {
+    with_app(|app| {
+        let screen = screen_at(app, None);
+        let mtm = app.mtm;
+        let Some(pane) = app.panes.get_mut(index).filter(|pane| pane.pane.window.homing) else { return false };
+        let frame = pane.window.frame();
+        let at = pointer_now(event, pane.scripted.then_some(frame.origin));
+        let screen = screen.or_else(|| pane.window.screen());
+        let home = home_frame(&pane.window, &pane.pane.window, visible_frame(mtm, screen.as_deref()));
+        // A frame must not take the pointer to be in the view meanwhile.
+        pane.held = None;
+        pane.hand = Some((Move::new((at.x, -at.y), top_left(frame), top_left(home)), frame.origin));
+        true
+    })
+    .unwrap_or(false)
+}
+
+/// A frame's top-left, y down.
+fn top_left(frame: NSRect) -> (f64, f64) {
+    (frame.origin.x, -(frame.origin.y + frame.size.height))
+}
+
+/// The screen a point is on; a script's is the one its run uses.
+fn screen_at(app: &MacApp, at: Option<NSPoint>) -> Option<Retained<NSScreen>> {
+    if app.script.is_some() {
+        return app.screen.clone();
+    }
+    let at = at.unwrap_or_else(NSEvent::mouseLocation);
+    let on = |f: NSRect| at.x >= f.origin.x && at.x <= f.origin.x + f.size.width && at.y >= f.origin.y && at.y <= f.origin.y + f.size.height;
+    NSScreen::screens(app.mtm).iter().find(|screen| on(screen.frame()))
+}
+
+/// The pointer moved with the window in hand. False when it is not.
+fn move_window(index: usize, event: &NSEvent) -> bool {
+    crate::frames::delivered();
+    let moved = with_app(|app| {
+        let mtm = app.mtm;
+        let (scripted, from) = {
+            let pane = app.panes.get(index)?;
+            (pane.scripted, pane.hand.as_ref()?.1)
+        };
+        let at = pointer_now(event, scripted.then_some(from));
+        let screen = screen_at(app, Some(at));
+        let pane = app.panes.get_mut(index)?;
+        let screen = screen.or_else(|| pane.window.screen())?;
+        let home = home_frame(&pane.window, &pane.pane.window, screen.visibleFrame());
+        let Some(moved) = pane.hand.as_mut()?.0.to((at.x, -at.y), top_left(home)) else { return Some(None) };
+        pane.pane.window.away = moved.away;
+        let window = pane.window.clone();
+        // A script's stays on its own display, like all its windows.
+        let guides = app.guides.get_or_insert_with(|| {
+            let window = make_window(mtm, home, NSWindowStyleMask::Borderless, scripted.then_some(&*screen), false);
+            // SAFETY: the app owns it, and never closes it.
+            unsafe { window.setReleasedWhenClosed(false) };
+            Guides::new(window, mtm)
+        });
+        guides.show(&screen, home, &window);
+        guides.strength(moved.guides);
+        for way in 0..2 {
+            if moved.caught[way] {
+                guides.flash(way);
+            }
+        }
+        let tap = !scripted && moved.caught.contains(&true);
+        Some(Some((window, NSPoint::new(moved.at.0, -moved.at.1), tap)))
+    })
+    .flatten();
+    let Some(moved) = moved else { return false };
+    if let Some((window, top_left, tap)) = moved {
+        window.setFrameTopLeftPoint(top_left);
+        if tap {
+            NSHapticFeedbackManager::defaultPerformer()
+                .performFeedbackPattern_performanceTime(NSHapticFeedbackPattern::Alignment, NSHapticFeedbackPerformanceTime::Now);
+        }
+    }
+    true
+}
+
+/// The window is let go, wherever it is.
+fn let_go(index: usize) {
+    let moved = with_app(|app| {
+        let (hand, _) = app.panes.get_mut(index)?.hand.take()?;
+        if let Some(guides) = app.guides.as_mut().filter(|guides| guides.shown) {
+            guides.fade();
+        }
+        hand.begun().then_some(())
+    });
+    if moved.flatten().is_none() {
+        return;
+    }
+    // Once they have faded, unless they are wanted again by then.
+    let gone = block2::RcBlock::new(|_: std::ptr::NonNull<NSTimer>| {
+        let window = with_app(|app| app.guides.as_ref().filter(|guides| !guides.shown).map(|guides| guides.window.clone()));
+        if let Some(window) = window.flatten() {
+            window.orderOut(None);
+        }
+    });
+    // SAFETY: the block only touches the main thread's app, on whose run
+    // loop the timer is.
+    unsafe {
+        let timer = NSTimer::timerWithTimeInterval_repeats_block(super::guides::FADE_OUT + 0.05, false, &gone);
+        NSRunLoop::currentRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes);
+    }
+    tell_moved(index);
+}
+
+fn tell_moved(index: usize) {
+    let commands = with_pane(index, |pane, _| run_on_moved(&mut pane.pane.ui, &pane.pane.window, index, pane.dark, pane.pane.material));
+    apply_commands(index, commands.unwrap_or_default());
+}
+
+/// Put a window that has a home back there.
+fn go_home(index: usize) {
+    let there = with_app(|app| {
+        let (mtm, on) = (app.mtm, app.screen.clone());
+        let pane = app.panes.get_mut(index).filter(|pane| pane.pane.window.homing)?;
+        pane.hand = None;
+        pane.pane.window.away = (0.0, 0.0);
+        let screen = on.or_else(|| pane.window.screen());
+        Some((pane.window.clone(), home_frame(&pane.window, &pane.pane.window, visible_frame(mtm, screen.as_deref())), pane.up))
+    });
+    let Some((window, home, seen)) = there.flatten() else { return };
+    window.setFrame_display_animate(home, true, seen);
+    tell_moved(index);
+}
+
 /// Do what a window's [`crate::Remote`] was asked, on the main thread.
 fn answer_remote(index: usize) {
     let asks = with_pane(index, |pane, _| pane.pane.window.remote.as_ref().map(crate::Remote::take)).flatten().unwrap_or_default();
@@ -1397,6 +1560,7 @@ fn answer_remote(index: usize) {
             Ask::Toggle(_) if up => Command::Hide,
             Ask::Toggle(at) => Command::Show(at),
             Ask::Hide => Command::Hide,
+            Ask::GoHome => Command::GoHome,
             Ask::Close => Command::Close,
         };
         apply_commands(index, vec![command]);
@@ -1750,7 +1914,7 @@ fn open_window(
     }
 
     // Place it.
-    if spec.position.is_none() && screen.is_none() {
+    if spec.position.is_none() && screen.is_none() && !spec.homing {
         window.center();
     } else {
         place(&window, spec, visible_frame(mtm, screen));
@@ -1777,13 +1941,26 @@ fn open_window(
 /// Put a window where it asked to be on a screen's `visible` part, or a third
 /// of the way down its middle.
 fn place(window: &NSWindow, spec: &Window, visible: NSRect) {
+    let mut frame = home_frame(window, spec, visible);
+    if spec.away != (0.0, 0.0) {
+        // Moved from there, but never off a screen smaller than the last.
+        let within = |at: f64, from: f64, room: f64| at.min(from + room).max(from);
+        frame.origin.x = within(frame.origin.x + spec.away.0, visible.origin.x, visible.size.width - frame.size.width);
+        frame.origin.y = within(frame.origin.y - spec.away.1, visible.origin.y, visible.size.height - frame.size.height);
+    }
+    window.setFrame_display(frame, false);
+}
+
+/// Where a window goes on a screen's `visible` part if nobody moved it.
+fn home_frame(window: &NSWindow, spec: &Window, visible: NSRect) -> NSRect {
     let mut frame = window.frame();
     let (x, y) = spec.position.unwrap_or((
         ((visible.size.width - frame.size.width) / 2.0).max(0.0),
         ((visible.size.height - frame.size.height) / 3.0).max(0.0),
     ));
-    frame.origin = NSPoint::new(visible.origin.x + x, visible.origin.y + visible.size.height - y - frame.size.height);
-    window.setFrame_display(frame, false);
+    // On whole points, as AppKit puts it: home is where it can be.
+    frame.origin = NSPoint::new((visible.origin.x + x).round(), (visible.origin.y + visible.size.height - y - frame.size.height).round());
+    frame
 }
 
 /// A borderless window over the whole screen the run uses, drawing the stage.
@@ -2160,7 +2337,7 @@ impl MacDriver<'_> {
                     pane.surface = None;
                     pane.window.orderOut(None);
                 }
-                Command::Show(_) | Command::Hide => self.app.summons.push((window, command)),
+                Command::Show(_) | Command::Hide | Command::GoHome => self.app.summons.push((window, command)),
             }
         }
     }
@@ -2364,9 +2541,14 @@ fn script_tick(mtm: MainThreadMarker) {
     .flatten();
     for (view, kind, event) in with_app(|app| std::mem::take(&mut app.native)).unwrap_or_default() {
         match kind {
-            NativePointer::Down => view.pointer(&event, Pointer::Down),
-            NativePointer::Drag => view.pointer(&event, Pointer::Move),
-            NativePointer::Up => view.pointer(&event, Pointer::Up),
+            NativePointer::Down => view.pointer(&event, Pointer::Down) && take_hold(view.ivars().index.get(), &event),
+            NativePointer::Drag => move_window(view.ivars().index.get(), &event) || view.pointer(&event, Pointer::Move),
+            NativePointer::Up => {
+                let index = view.ivars().index.get();
+                move_window(index, &event);
+                let_go(index);
+                view.pointer(&event, Pointer::Up)
+            }
         };
     }
     for (window, size) in with_app(|app| std::mem::take(&mut app.resizes)).unwrap_or_default() {
@@ -2464,6 +2646,7 @@ impl Backend for MacBackend {
                 scripted,
                 up: true,
                 warming: false,
+                hand: None,
             });
         }
         for (index, pane) in panes.into_iter().enumerate() {
@@ -2472,6 +2655,7 @@ impl Backend for MacBackend {
             mac_panes.push(MacPane {
                 up: !pane.window.panel,
                 warming: false,
+                hand: None,
                 surface: None,
                 pane,
                 window,
@@ -2559,6 +2743,7 @@ impl Backend for MacBackend {
                 native: Vec::new(),
                 resizes: Vec::new(),
                 summons: Vec::new(),
+                guides: None,
                 mtm,
             })
         });
@@ -2840,7 +3025,10 @@ mod tests {
         let code = source.split("#[cfg(test)]").next().unwrap();
         assert_eq!(code.matches("initWithContentRect").count(), 3, "windows are made only in make_window");
         assert!(code.contains("None if panel =>"), "a scripted panel is a pinned window like any other");
-        assert_eq!(code.matches("= make_window(mtm,").count(), 2, "open_window and open_stage, both given the run's screen");
+        assert_eq!(code.matches("= make_window(mtm,").count(), 3, "open_window and open_stage, given the run's screen, and the guides");
+        assert!(code.contains("NSWindowStyleMask::Borderless, scripted.then_some(&*screen), false)"), "a scripted run's guides are on its screen");
+        let hand = &code[code.find("fn screen_at(").unwrap()..];
+        assert!(hand[..hand.find("\n}\n").unwrap()].contains("return app.screen.clone()"), "a scripted window is moved on the run's screen only");
         assert_eq!(code.matches("confined(app)").count(), 2, "checked before the run starts and on every script tick");
         assert!(code.contains("if drag && !scripted"), "a scripted press never moves the window");
         assert!(!code.contains("CGEventPost"), "synthetic input goes to this app's own queue, never the system's");

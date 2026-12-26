@@ -56,6 +56,8 @@ impl Panes {
                     self.apply(window, asked);
                 }
                 Command::Hide => {}
+                // Nor is any of them anywhere.
+                Command::GoHome => {}
             }
         }
     }

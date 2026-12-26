@@ -3,6 +3,8 @@
 
 pub(crate) mod headless;
 #[cfg(target_os = "macos")]
+mod guides;
+#[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
 mod spelling;

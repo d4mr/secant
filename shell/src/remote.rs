@@ -16,6 +16,7 @@ pub(crate) enum Ask {
     Hide,
     /// Hide it if it is up, else show it.
     Toggle(Option<f64>),
+    GoHome,
     Close,
 }
 
@@ -69,6 +70,12 @@ impl Remote {
     /// then counts from the press, not from this call.
     pub fn toggle_at(&self, at: f64) {
         self.ask(Ask::Toggle(Some(at)));
+    }
+
+    /// Put a [`homing`](crate::Window::homing) window back where it came
+    /// from, up or not.
+    pub fn go_home(&self) {
+        self.ask(Ask::GoHome);
     }
 
     /// Close the window for good. The shell's run ends with its last one.

@@ -20,7 +20,9 @@
 //!
 //! A window can also be a [`panel`](Window::panel): out of sight until it is
 //! summoned with a [`Remote`], over the app in front and without taking its
-//! place, as a launcher or a palette needs.
+//! place, as a launcher or a palette needs. One that is
+//! [`homing`](Window::homing) can be moved, shows where it came from while
+//! it is, and holds on there.
 //!
 //! * Embedders (a browser) never depend on this crate, and core does not:
 //!   it is one host built on core's public API, like any other.
@@ -41,6 +43,7 @@ mod bench;
 mod frames;
 #[doc(hidden)]
 pub mod gpu_load;
+mod home;
 mod hud;
 mod remote;
 mod script;
