@@ -5,6 +5,8 @@ use std::rc::Rc;
 
 use secant::{Handled, KeyPress, Ui};
 
+use crate::remote::Remote;
+
 /// What shows through where the app paints nothing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Translucency {
@@ -145,6 +147,7 @@ pub enum AppearanceMode {
 
 pub(crate) type KeyHook = Rc<dyn Fn(&mut Host, KeyPress) -> Handled>;
 pub(crate) type Setup = Box<dyn FnOnce(&mut Ui)>;
+pub(crate) type ShowHook = Rc<dyn Fn(&mut Host)>;
 pub(crate) type BenchMotion = Rc<dyn Fn(&mut Ui, f32)>;
 
 /// A window to open.
@@ -174,6 +177,9 @@ pub struct Window {
     pub(crate) position: Option<(f64, f64)>,
     pub(crate) setup: Option<Setup>,
     pub(crate) on_key: Option<KeyHook>,
+    pub(crate) panel: bool,
+    pub(crate) remote: Option<Remote>,
+    pub(crate) on_show: Option<ShowHook>,
     pub(crate) bench_motion: Option<BenchMotion>,
 }
 
@@ -193,6 +199,9 @@ impl Window {
             position: None,
             setup: None,
             on_key: None,
+            panel: false,
+            remote: None,
+            on_show: None,
             bench_motion: None,
         }
     }
@@ -283,6 +292,40 @@ impl Window {
         self
     }
 
+    /// A panel to summon over whatever is in front: a launcher, a command
+    /// palette, a picker.
+    ///
+    /// * It opens out of sight, drawn and ready, and comes up when asked:
+    ///   [`Remote::show`], or [`Host::show`] from a hook.
+    /// * It takes the keyboard without making its app the active one, so the
+    ///   app in front stays in front and has the keyboard back when the
+    ///   panel goes.
+    /// * It floats over other windows, on whichever space and screen the
+    ///   person is, full screen included, and has no title bar.
+    /// * It goes when the keyboard goes elsewhere: a click outside it.
+    ///
+    /// An app with nothing but panels has no Dock icon and no menu bar.
+    /// Off macOS, and headless, it is an ordinary window.
+    pub fn panel(mut self) -> Self {
+        self.panel = true;
+        self.resizable = false;
+        self.titlebar = Titlebar::Transparent;
+        self
+    }
+
+    /// Show, hide and close this window from outside its hooks with `remote`.
+    pub fn remote(mut self, remote: &Remote) -> Self {
+        self.remote = Some(remote.clone());
+        self
+    }
+
+    /// Run each time a [`panel`](Window::panel) is about to come up, before
+    /// its first frame is drawn: clear the last query, take the focus.
+    pub fn on_show(mut self, hook: impl Fn(&mut Host) + 'static) -> Self {
+        self.on_show = Some(Rc::new(hook));
+        self
+    }
+
     /// Keys the UI did not use come here, with a handle to the window.
     pub fn on_key(mut self, hook: impl Fn(&mut Host, KeyPress) -> Handled + 'static) -> Self {
         self.on_key = Some(Rc::new(hook));
@@ -296,6 +339,9 @@ pub(crate) enum Command {
     Appearance(AppearanceMode),
     Material(SystemMaterial),
     Close,
+    /// See [`crate::remote::Ask::Show`].
+    Show(Option<f64>),
+    Hide,
 }
 
 /// A window, as hooks and scripts see it: its `Ui`, and requests to the
@@ -341,6 +387,17 @@ impl Host<'_> {
     pub fn close(&mut self) {
         self.commands.push(Command::Close);
     }
+
+    /// Bring a [`panel`](Window::panel) up, with the keyboard.
+    pub fn show(&mut self) {
+        self.commands.push(Command::Show(None));
+    }
+
+    /// Put a [`panel`](Window::panel) out of sight. The keyboard goes back
+    /// to the app in front.
+    pub fn hide(&mut self) {
+        self.commands.push(Command::Hide);
+    }
 }
 
 /// A key press: to the UI first, then, if it did not want it, to the
@@ -362,6 +419,17 @@ pub(crate) fn route_key(
     let mut host = Host { ui, index, dark, material, commands: &mut commands };
     let handled = hook(&mut host, press);
     (handled, commands)
+}
+
+/// Run a window's `on_show` hook. Returns what it asked of the window, but
+/// for being shown, which it already is.
+pub(crate) fn run_on_show(ui: &mut Ui, window: &Window, index: usize, dark: bool, material: SystemMaterial) -> Vec<Command> {
+    let mut commands = Vec::new();
+    if let Some(hook) = window.on_show.clone() {
+        hook(&mut Host { ui, index, dark, material, commands: &mut commands });
+    }
+    commands.retain(|command| !matches!(command, Command::Show(_)));
+    commands
 }
 
 /// Set the theme's appearance and the host band to match `dark`.

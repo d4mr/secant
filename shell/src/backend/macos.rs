@@ -28,9 +28,9 @@ use objc2::{AnyThread, ClassType, DefinedClass, Message, MainThreadMarker, MainT
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication, NSApplicationActivationPolicy,
     NSApplicationDelegate, NSAutoresizingMaskOptions, NSBackingStoreType, NSColor, NSCursor, NSEvent,
-    NSEventModifierFlags, NSEventType, NSMenu, NSMenuItem, NSPasteboard, NSPasteboardTypeString, NSResponder,
+    NSEventModifierFlags, NSEventType, NSMenu, NSMenuItem, NSPanel, NSPasteboard, NSPasteboardTypeString, NSResponder,
     NSScreen, NSTextInputClient, NSTrackingArea, NSTrackingAreaOptions, NSView, NSVisualEffectBlendingMode,
-    NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowButton, NSWindowDelegate,
+    NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowAnimationBehavior, NSWindowButton, NSWindowCollectionBehavior, NSWindowDelegate,
     NSWindowStyleMask, NSWindowTitleVisibility,
 };
 use objc2_foundation::{
@@ -44,10 +44,11 @@ use secant::prelude::*;
 use secant::{Clipboard, KeyPress, macos_input};
 
 use crate::frames::{FrameLog, FrameSample};
+use crate::remote::Ask;
 use crate::script::{Driver, NativePointer, Outcome, Runner, Script};
 use crate::stage;
 use crate::window::{
-    AppearanceMode, Command, Host, SystemMaterial, Titlebar, Translucency, Window, apply_appearance, route_key,
+    AppearanceMode, Command, Host, SystemMaterial, Titlebar, Translucency, Window, apply_appearance, route_key, run_on_show,
 };
 use crate::{Backend, Pane, Shell};
 
@@ -117,6 +118,10 @@ struct MacPane {
     bench: Option<Bench>,
     /// A script runs this window.
     scripted: bool,
+    /// In sight: always, but for a [`Window::panel`] waiting to be summoned.
+    up: bool,
+    /// A panel drawing its first frame unseen, at launch.
+    warming: bool,
 }
 
 /// The pacing benchmark's progress ([`crate::bench`]).
@@ -149,6 +154,9 @@ struct MacApp {
     /// borrow, so the view draws at the new size at once, as in a live
     /// resize).
     resizes: Vec<(Retained<NSWindow>, NSSize)>,
+    /// What a script asked of a panel, done after its tick for the same
+    /// reason.
+    summons: Vec<(usize, Command)>,
     mtm: MainThreadMarker,
 }
 
@@ -810,7 +818,10 @@ fn draw(pane: &mut MacPane, dt: f32, target: Option<(f64, f64)>, drawable: Optio
     access_requests(index, &mut pane.pane.ui);
     pane.pane.ui.set_pixel_scale(pane.scale as f32);
     // A script's windows need not be key to be looked at as if they were.
-    pane.pane.ui.set_window_active(pane.scripted || pane.window.isKeyWindow());
+    // A panel is up only while it has the keyboard, and its first frame is
+    // drawn just before it gets it.
+    let panel = pane.pane.window.panel && pane.up;
+    pane.pane.ui.set_window_active(pane.scripted || panel || pane.window.isKeyWindow());
     pane.pane.ui.frame(w, h, dt);
     let mut present = None;
     // A scene the surface already shows is not presented again: it would
@@ -913,6 +924,7 @@ fn tick(index: usize, target: Option<(f64, f64)>, drawable: Option<&ProtocolObje
         }
         bench_step(pane)
     });
+    warmed(index);
     after_frames();
     if done == Some(true)
         && let Some(mtm) = MainThreadMarker::new()
@@ -1126,6 +1138,10 @@ const IDLE_TICKS: u32 = 60;
 
 /// Keep ticking: something changed.
 fn start(pane: &mut MacPane) {
+    // Out of sight there is nothing to draw for; showing it draws.
+    if !pane.up && !pane.warming {
+        return;
+    }
     pane.poked = true;
     pane.idle = 0;
     if pane.running {
@@ -1251,8 +1267,125 @@ fn apply_commands(index: usize, commands: Vec<Command>) {
                 }
                 with_pane(index, |pane, _| pane.pane.material = material);
             }
+            // `performClose:` wants a close button, which a panel has not.
+            Command::Close if with_pane(index, |pane, _| pane.pane.window.panel) == Some(true) => window.close(),
             Command::Close => window.performClose(None),
+            Command::Show(asked) => show_panel(index, asked),
+            Command::Hide => hide_panel(index),
         }
+    }
+}
+
+/// Keep a panel ready out of sight: on screen, wholly transparent and deaf
+/// to the pointer. A window ordered out has no drawables, and gets its first
+/// a refresh or more after it is ordered in, so a panel that waited there
+/// would come up empty.
+fn stand_by(index: usize) {
+    if let Some(window) = with_pane(index, |pane, _| pane.window.clone()) {
+        window.setAlphaValue(0.0);
+        window.setIgnoresMouseEvents(true);
+        in_accessibility(&window, false);
+        window.orderFrontRegardless();
+    }
+}
+
+/// Whether assistive apps are told of a window: not of one out of sight.
+fn in_accessibility(window: &NSWindow, yes: bool) {
+    // SAFETY: a BOOL property of NSAccessibility, which NSWindow adopts.
+    unsafe {
+        let _: () = msg_send![window, setAccessibilityElement: yes];
+    }
+}
+
+/// A panel's first frame is drawn, which builds the GPU's pipelines and the
+/// glyphs: rest until it is summoned.
+fn warmed(index: usize) {
+    with_pane(index, |pane, _| {
+        if pane.warming && pane.shown {
+            pane.warming = false;
+            if !pane.up {
+                stop(pane);
+            }
+        }
+    });
+}
+
+/// Bring a panel up: draw it as it should look, then let it be seen. The
+/// frame goes out in the Core Animation transaction this turn of the run
+/// loop ends with, so what it showed last is not seen first.
+fn show_panel(index: usize, asked: Option<f64>) {
+    let fresh = with_pane(index, |pane, mtm| {
+        if !pane.pane.window.panel || pane.up {
+            return None;
+        }
+        pane.up = true;
+        note_input(pane, asked.unwrap_or_else(uptime));
+        if !pane.scripted {
+            place(&pane.window, &pane.pane.window, visible_frame(mtm, NSScreen::mainScreen(mtm).as_deref()));
+        }
+        let commands = run_on_show(&mut pane.pane.ui, &pane.pane.window, index, pane.dark, pane.pane.material);
+        Some((pane.window.clone(), pane.scripted, commands))
+    })
+    .flatten();
+    let Some((window, scripted, commands)) = fresh else { return };
+    apply_commands(index, commands);
+    // The hook may have thought better of it.
+    if with_pane(index, |pane, _| pane.up) != Some(true) {
+        return;
+    }
+    let transaction = |on: bool| {
+        with_pane(index, |pane, _| {
+            if let Some(surface) = &mut pane.surface {
+                surface.set_transaction(on);
+            }
+        });
+    };
+    transaction(true);
+    redraw(index);
+    transaction(false);
+    window.setAlphaValue(1.0);
+    in_accessibility(&window, true);
+    // A script's is on the off-screen display, never key (`confined` sees to
+    // it) and deaf to the person's pointer.
+    if !scripted {
+        window.setIgnoresMouseEvents(false);
+        window.makeKeyAndOrderFront(None);
+    }
+}
+
+/// Take a panel out of sight; the app in front has the keyboard again.
+fn hide_panel(index: usize) {
+    let window = with_pane(index, |pane, _| {
+        if !pane.pane.window.panel || !std::mem::take(&mut pane.up) {
+            return None;
+        }
+        // A press or a drag does not outlive the panel.
+        pane.held = None;
+        pane.pane.ui.input(Input::PointerLeave);
+        stop(pane);
+        Some(pane.window.clone())
+    })
+    .flatten();
+    if let Some(window) = window {
+        // Only a window ordered out gives the keyboard back.
+        window.orderOut(None);
+        stand_by(index);
+    }
+}
+
+/// Do what a window's [`crate::Remote`] was asked, on the main thread.
+fn answer_remote(index: usize) {
+    let asks = with_pane(index, |pane, _| pane.pane.window.remote.as_ref().map(crate::Remote::take)).flatten().unwrap_or_default();
+    for ask in asks {
+        let up = with_pane(index, |pane, _| pane.up).unwrap_or(false);
+        let command = match ask {
+            Ask::Show(at) => Command::Show(at),
+            Ask::Toggle(_) if up => Command::Hide,
+            Ask::Toggle(at) => Command::Show(at),
+            Ask::Hide => Command::Hide,
+            Ask::Close => Command::Close,
+        };
+        apply_commands(index, vec![command]);
     }
 }
 
@@ -1423,14 +1556,37 @@ fn confined(app: &MacApp) -> Result<(), String> {
 }
 
 /// Take every window of the run off screen, now.
+/// Above ordinary and floating windows and the menu bar (24), under menus
+/// (101): `NSStatusWindowLevel`.
+const PANEL_LEVEL: isize = 25;
+
 fn hide_all(app: &MacApp) {
     for pane in &app.panes {
         pane.window.orderOut(None);
     }
 }
 
-fn make_window(mtm: MainThreadMarker, content: NSRect, style: NSWindowStyleMask, screen: Option<&NSScreen>) -> Retained<NSWindow> {
+fn make_window(mtm: MainThreadMarker, content: NSRect, style: NSWindowStyleMask, screen: Option<&NSScreen>, panel: bool) -> Retained<NSWindow> {
     match screen {
+        None if panel => {
+            let style = style | NSWindowStyleMask::NonactivatingPanel;
+            // SAFETY: as below, on AppKit's subclass for panels.
+            let window: Retained<NSPanel> = unsafe {
+                msg_send![NSPanel::alloc(mtm), initWithContentRect: content, styleMask: style, backing: NSBackingStoreType::Buffered, defer: false]
+            };
+            window.setFloatingPanel(true);
+            // It is up while it has the keyboard, not while its app is the
+            // active one: it never is.
+            window.setHidesOnDeactivate(false);
+            window.setBecomesKeyOnlyIfNeeded(false);
+            window.setLevel(PANEL_LEVEL);
+            window.setCollectionBehavior(
+                NSWindowCollectionBehavior::CanJoinAllSpaces
+                    | NSWindowCollectionBehavior::FullScreenAuxiliary
+                    | NSWindowCollectionBehavior::IgnoresCycle,
+            );
+            Retained::into_super(window)
+        }
         // SAFETY: designated initialiser; the window is released explicitly.
         None => unsafe {
             NSWindow::initWithContentRect_styleMask_backing_defer(NSWindow::alloc(mtm), content, style, NSBackingStoreType::Buffered, false)
@@ -1501,7 +1657,10 @@ fn open_window(
     screen: Option<&NSScreen>,
 ) -> (Retained<NSWindow>, Retained<SecantView>, Option<Retained<NSVisualEffectView>>) {
     let spec = &pane.window;
-    let mut style = NSWindowStyleMask::Titled | NSWindowStyleMask::Closable | NSWindowStyleMask::Miniaturizable;
+    let mut style = NSWindowStyleMask::Titled;
+    if !spec.panel {
+        style |= NSWindowStyleMask::Closable | NSWindowStyleMask::Miniaturizable;
+    }
     if spec.resizable {
         style |= NSWindowStyleMask::Resizable;
     }
@@ -1509,13 +1668,24 @@ fn open_window(
         style |= NSWindowStyleMask::FullSizeContentView;
     }
     let content = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(spec.size.0, spec.size.1));
-    let window = make_window(mtm, content, style, screen);
+    let window = make_window(mtm, content, style, screen, spec.panel);
     // SAFETY: the window is owned by the pane and closed before release.
     unsafe { window.setReleasedWhenClosed(false) };
     window.setTitle(&NSString::from_str(&spec.title));
     if spec.titlebar == Titlebar::Transparent {
         window.setTitlebarAppearsTransparent(true);
         window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
+    }
+    if spec.panel {
+        // The system fades and scales windows in over a fifth of a second:
+        // a panel is wanted now.
+        window.setAnimationBehavior(NSWindowAnimationBehavior::None);
+        // Titled, for the system's corners and shadow, with none of the title.
+        for button in [NSWindowButton::CloseButton, NSWindowButton::MiniaturizeButton, NSWindowButton::ZoomButton] {
+            if let Some(button) = window.standardWindowButton(button) {
+                button.setHidden(true);
+            }
+        }
     }
     if let Some((w, h)) = spec.min_size {
         window.setContentMinSize(NSSize::new(w, h));
@@ -1566,19 +1736,14 @@ fn open_window(
     }
 
     // Place it.
-    let visible = visible_frame(mtm, screen);
-    let mut frame = window.frame();
-    let (x, y) = spec.position.unwrap_or((
-        ((visible.size.width - frame.size.width) / 2.0).max(0.0),
-        ((visible.size.height - frame.size.height) / 3.0).max(0.0),
-    ));
-    frame.origin = NSPoint::new(visible.origin.x + x, visible.origin.y + visible.size.height - y - frame.size.height);
     if spec.position.is_none() && screen.is_none() {
         window.center();
     } else {
-        window.setFrame_display(frame, false);
+        place(&window, spec, visible_frame(mtm, screen));
     }
-    if scripted {
+    if spec.panel {
+        // Out of sight until it is summoned: see `stand_by`.
+    } else if scripted {
         // The script is the only input: the person's real pointer passing
         // over the window must not hover, press or leave anything.
         window.setIgnoresMouseEvents(true);
@@ -1595,10 +1760,22 @@ fn open_window(
     (window, view, effect)
 }
 
+/// Put a window where it asked to be on a screen's `visible` part, or a third
+/// of the way down its middle.
+fn place(window: &NSWindow, spec: &Window, visible: NSRect) {
+    let mut frame = window.frame();
+    let (x, y) = spec.position.unwrap_or((
+        ((visible.size.width - frame.size.width) / 2.0).max(0.0),
+        ((visible.size.height - frame.size.height) / 3.0).max(0.0),
+    ));
+    frame.origin = NSPoint::new(visible.origin.x + x, visible.origin.y + visible.size.height - y - frame.size.height);
+    window.setFrame_display(frame, false);
+}
+
 /// A borderless window over the whole screen the run uses, drawing the stage.
 fn open_stage(mtm: MainThreadMarker, index: usize, screen: Option<&NSScreen>) -> (Retained<NSWindow>, Retained<SecantView>) {
     let frame = screen_frame(mtm, screen);
-    let window = make_window(mtm, NSRect::new(NSPoint::new(0.0, 0.0), frame.size), NSWindowStyleMask::Borderless, screen);
+    let window = make_window(mtm, NSRect::new(NSPoint::new(0.0, 0.0), frame.size), NSWindowStyleMask::Borderless, screen, false);
     // SAFETY: as above.
     unsafe { window.setReleasedWhenClosed(false) };
     window.setIgnoresMouseEvents(true);
@@ -1729,8 +1906,10 @@ define_class!(
     unsafe impl NSApplicationDelegate for Delegate {
         #[unsafe(method(applicationDidFinishLaunching:))]
         fn did_finish_launching(&self, _note: &NSNotification) {
-            let scripted = with_app(|app| app.script.is_some()).unwrap_or(true);
-            if !scripted {
+            // A panel comes up without its app, so nothing but panels asks
+            // for the front.
+            let quiet = with_app(|app| app.script.is_some() || app.panes.iter().all(|p| p.pane.window.panel)).unwrap_or(true);
+            if !quiet {
                 let app = NSApplication::sharedApplication(self.mtm());
                 #[allow(deprecated)]
                 app.activateIgnoringOtherApps(true);
@@ -1752,6 +1931,9 @@ define_class!(
                             unsafe { let _: () = msg_send![&**link, invalidate]; }
                         }
                         pane.surface = None;
+                        if let Some(remote) = &pane.pane.window.remote {
+                            remote.disconnect();
+                        }
                     }
                 }
                 app.panes.iter().filter(|p| !p.stage).all(|p| p.closed)
@@ -1769,6 +1951,14 @@ define_class!(
         #[unsafe(method(windowDidResignKey:))]
         fn window_did_resign_key(&self, note: &NSNotification) {
             key_changed(&note.object());
+            // A panel without the keyboard is in the way.
+            let panel = with_app(|app| {
+                let found = app.panes.iter().position(|p| closing_is(&note.object(), &p.window));
+                found.filter(|&i| app.panes[i].pane.window.panel && !app.panes[i].scripted)
+            });
+            if let Some(index) = panel.flatten() {
+                hide_panel(index);
+            }
         }
 
         #[unsafe(method(windowDidResize:))]
@@ -1837,25 +2027,32 @@ define_class!(
             // Delivered on the main thread (see `wake_host`).
             with_pane(self.ivars().index, |pane, _| start(pane));
         }
+
+        #[unsafe(method(secantRemote:))]
+        fn remote(&self, _sender: Option<&AnyObject>) {
+            // The same way.
+            answer_remote(self.ivars().index);
+        }
     }
 );
 
 /// The wake host for pane `index`: performs `secantWake:` on the main
-/// thread in the common modes, so a wake lands during live resize too.
-fn wake_host(index: usize) -> impl Fn() + Send + Sync + 'static {
+/// thread in the common modes, so a wake lands during live resize too. Its
+/// remote's comes the same way, with `secantRemote:`.
+fn wake_host(index: usize, selector: Sel) -> impl Fn() + Send + Sync + 'static {
     let this = WakeTarget::alloc().set_ivars(WakeIvars { index });
     // SAFETY: NSObject's init.
     let target: Retained<WakeTarget> = unsafe { msg_send![super(this), init] };
     move || {
         // SAFETY: NSObject's main-thread perform; the target answers
-        // `secantWake:` with one object argument, and Foundation retains it
+        // both selectors with one object argument, and Foundation retains it
         // until the call runs.
         unsafe {
             let modes = NSArray::from_slice(&[NSRunLoopCommonModes]);
             let none: Option<&AnyObject> = None;
             let _: () = msg_send![
                 &*target,
-                performSelectorOnMainThread: sel!(secantWake:),
+                performSelectorOnMainThread: selector,
                 withObject: none,
                 waitUntilDone: false,
                 modes: &*modes
@@ -1949,6 +2146,7 @@ impl MacDriver<'_> {
                     pane.surface = None;
                     pane.window.orderOut(None);
                 }
+                Command::Show(_) | Command::Hide => self.app.summons.push((window, command)),
             }
         }
     }
@@ -2160,6 +2358,9 @@ fn script_tick(mtm: MainThreadMarker) {
     for (window, size) in with_app(|app| std::mem::take(&mut app.resizes)).unwrap_or_default() {
         window.setContentSize(size);
     }
+    for (index, command) in with_app(|app| std::mem::take(&mut app.summons)).unwrap_or_default() {
+        apply_commands(index, vec![command]);
+    }
     after_frames();
     if let Some(result) = finished {
         finish(mtm, result);
@@ -2192,6 +2393,9 @@ impl Backend for MacBackend {
                 .into());
         }
         let screen = target_screen(mtm, script.as_ref())?;
+        // Nothing but panels: no Dock icon, and no menu, whose keys (quit,
+        // close, minimize) would work in a panel that shows none of them.
+        let summoned = panes.iter().all(|pane| pane.window.panel);
         let app = NSApplication::sharedApplication(mtm);
         app.setActivationPolicy(if scripted {
             // A scripted run stays out of the Dock and can never be the
@@ -2200,12 +2404,16 @@ impl Backend for MacBackend {
             // takes it). Its input goes to its views directly, never by
             // way of a key window.
             NSApplicationActivationPolicy::Prohibited
+        } else if summoned {
+            NSApplicationActivationPolicy::Accessory
         } else {
             NSApplicationActivationPolicy::Regular
         });
         let delegate = Delegate::new(mtm);
         app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
-        app.setMainMenu(Some(&menu(mtm, &delegate)));
+        if !summoned {
+            app.setMainMenu(Some(&menu(mtm, &delegate)));
+        }
 
         let mut mac_panes = Vec::new();
         // The stage first, so the app's windows open above it.
@@ -2240,12 +2448,16 @@ impl Backend for MacBackend {
                 held: None,
                 bench: None,
                 scripted,
+                up: true,
+                warming: false,
             });
         }
         for (index, pane) in panes.into_iter().enumerate() {
             let (window, view, effect) = open_window(mtm, &pane, index, scripted, screen.as_deref());
             window.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
             mac_panes.push(MacPane {
+                up: !pane.window.panel,
+                warming: false,
                 surface: None,
                 pane,
                 window,
@@ -2283,7 +2495,10 @@ impl Backend for MacBackend {
                 };
                 apply_appearance(&mut pane.pane.ui, &pane.pane.window, pane.dark);
                 pane.pane.ui.set_clipboard(Pasteboard);
-                pane.pane.ui.set_wake_host(wake_host(index));
+                pane.pane.ui.set_wake_host(wake_host(index, sel!(secantWake:)));
+                if let Some(remote) = &pane.pane.window.remote {
+                    remote.connect(wake_host(index, sel!(secantRemote:)));
+                }
                 let waker = pane.pane.ui.waker();
                 pane.pane.ui.set_speller(super::spelling::Spelling::new(waker));
                 if !scripted || live {
@@ -2329,6 +2544,7 @@ impl Backend for MacBackend {
                 screen,
                 native: Vec::new(),
                 resizes: Vec::new(),
+                summons: Vec::new(),
                 mtm,
             })
         });
@@ -2337,12 +2553,18 @@ impl Backend for MacBackend {
             APP.with(|app| app.borrow_mut().take());
             return Err(problem);
         }
+        for index in 0..count {
+            if with_pane(index, |pane, _| pane.up) == Some(false) {
+                stand_by(index);
+            }
+        }
         if scripted {
             let timer = repeating_timer(&delegate, sel!(secantScriptTick:));
             with_app(|app| app.timer = Some(timer));
         }
         if !scripted || live {
             for index in 0..count {
+                with_pane(index, |pane, _| pane.warming = !pane.up);
                 with_pane(index, |pane, _| {
                     draw(pane, 0.0, None, None);
                     start(pane);
@@ -2581,7 +2803,8 @@ mod tests {
     fn every_window_passes_the_off_screen_gate() {
         let source = include_str!("macos.rs");
         let code = source.split("#[cfg(test)]").next().unwrap();
-        assert_eq!(code.matches("initWithContentRect").count(), 2, "windows are made only in make_window");
+        assert_eq!(code.matches("initWithContentRect").count(), 3, "windows are made only in make_window");
+        assert!(code.contains("None if panel =>"), "a scripted panel is a pinned window like any other");
         assert_eq!(code.matches("= make_window(mtm,").count(), 2, "open_window and open_stage, both given the run's screen");
         assert_eq!(code.matches("confined(app)").count(), 2, "checked before the run starts and on every script tick");
         assert!(code.contains("if drag && !scripted"), "a scripted press never moves the window");

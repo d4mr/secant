@@ -11,7 +11,7 @@ use secant::prelude::*;
 
 use crate::script::{Driver, Outcome, Runner};
 use crate::stage;
-use crate::window::{Command, Host, Translucency, apply_appearance, route_key};
+use crate::window::{Command, Host, Translucency, apply_appearance, route_key, run_on_show};
 use crate::{Backend, Pane, Shell};
 
 const DT: f32 = 1.0 / 60.0;
@@ -49,6 +49,13 @@ impl Panes {
                 }
                 Command::Material(material) => self.panes[window].material = material,
                 Command::Close => self.closed[window] = true,
+                // Every window is in sight here: only the hook is left.
+                Command::Show(_) => {
+                    let (dark, pane) = (self.dark[window], &mut self.panes[window]);
+                    let asked = run_on_show(&mut pane.ui, &pane.window, window, dark, pane.material);
+                    self.apply(window, asked);
+                }
+                Command::Hide => {}
             }
         }
     }

@@ -58,6 +58,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSGraphicsContext",
     "NSMenu",
     "NSMenuItem",
+    "NSPanel",
     "NSPasteboard",
     "NSResponder",
     "NSSpellChecker",
@@ -119,4 +120,8 @@ harness = false
 
 [[test]]
 name = "pacing_default"
+harness = false
+
+[[test]]
+name = "panel_window"
 harness = false
