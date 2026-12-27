@@ -341,6 +341,7 @@ impl Window {
     /// * The app has a Dock icon and a menu bar while one is open, so it is
     ///   found again with cmd-Tab like any window. When the last one goes,
     ///   both go with it, and the app that was in front before is again.
+    ///   Cmd-Q puts them away too: the panel is not what it is meant for.
     ///
     /// The shell's run does not wait for one that is away. Headless, it is
     /// an ordinary window.

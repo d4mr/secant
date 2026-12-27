@@ -2330,7 +2330,16 @@ define_class!(
 
         #[unsafe(method(secantQuit:))]
         fn quit(&self, _sender: Option<&AnyObject>) {
-            finish(self.mtm(), Ok(()));
+            // An app that is only here while such a window is up is gone, to
+            // whoever quits it, when the window is: the rest of it stays.
+            let up = with_app(|app| {
+                let hidden = app.panes.iter().enumerate().filter(|(_, p)| p.pane.window.hidden && p.up && !p.closed);
+                app.menu.is_some().then(|| hidden.map(|(index, _)| index).collect::<Vec<_>>())
+            });
+            match up.flatten() {
+                Some(up) => up.into_iter().for_each(hide_window),
+                None => finish(self.mtm(), Ok(())),
+            }
         }
     }
 );
