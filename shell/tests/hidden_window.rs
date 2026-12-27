@@ -42,6 +42,7 @@ fn main() {
         .size(560.0, 320.0)
         .hidden()
         .titlebar(Titlebar::Transparent)
+        .traffic_lights_centered(19.0, 26.0)
         .appearance(AppearanceMode::Dark)
         .remote(&remote)
         .setup(|ui| ui.provide(Shown::default()))
@@ -84,11 +85,17 @@ fn main() {
             .frames(6)
             .with(move |_| total.set(total.get() + after.get() - start.get()));
     }
+    // The system lays its title bar out again for a change of appearance.
+    let up = remote.clone();
+    script = script.with(move |_| up.show()).frames(12).with(|host| host.set_appearance(AppearanceMode::Light)).frames(30);
     let outcome = Shell::new().window(panel, theme, |_| el()).window(settings, theme, view).script(script).run();
-    if let Err(problem) = outcome {
-        eprintln!("hidden: {problem}");
-        std::process::exit(1);
-    }
+    let lights = match outcome {
+        Ok(outcome) => outcome.traffic_lights,
+        Err(problem) => {
+            eprintln!("hidden: {problem}");
+            std::process::exit(1);
+        }
+    };
     let mut failures = 0;
     let mut check = |ok: bool, what: String| {
         println!("{} {what}", if ok { "ok  " } else { "FAIL" });
@@ -106,6 +113,7 @@ fn main() {
     let wrong: Vec<(u32, f32)> = (1..=TIMES).map(|i| (i, seen(i))).filter(|&(i, w)| (w - width(i)).abs() > 2.0).collect();
     check(early.get() == 0, format!("views run before it was asked for: {}", early.get()));
     check(wrong.is_empty(), format!("times with something else on screen, and the bar's width there: {wrong:?}"));
+    check(lights.len() == 3 && lights.iter().all(|&(_, y)| (y - 26.0).abs() <= 0.5), format!("its buttons are where they were, light after dark: {lights:?}"));
     check(hidden.get() == TIMES, format!("told it had gone {} times of {TIMES}", hidden.get()));
     check(away.get() == 0, format!("views run while away: {}", away.get()));
     if wrong.is_empty() {

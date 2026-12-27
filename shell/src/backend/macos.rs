@@ -276,6 +276,10 @@ define_class!(
         #[unsafe(method(viewDidChangeEffectiveAppearance))]
         fn did_change_appearance(&self) {
             let index = self.ivars().index.get();
+            // The system lays its title bar out again for it, once this is
+            // over, with its buttons where it has them.
+            // SAFETY: the view's own method, which takes nothing.
+            let _: () = unsafe { msg_send![self, performSelector: sel!(secantPlaceLights), withObject: None::<&AnyObject>, afterDelay: 0.0f64] };
             with_pane(index, |pane, _| {
                 if pane.pane.window.appearance == AppearanceMode::System {
                     let dark = effective_dark(&pane.view);
@@ -286,6 +290,14 @@ define_class!(
                     }
                 }
             });
+        }
+
+        #[unsafe(method(secantPlaceLights))]
+        fn place_lights(&self) {
+            let found = with_pane(self.ivars().index.get(), |pane, _| (pane.window.clone(), pane.pane.window.traffic_lights));
+            if let Some((window, at)) = found {
+                place_traffic_lights(&window, at);
+            }
         }
 
         #[unsafe(method(updateTrackingAreas))]
@@ -2966,7 +2978,7 @@ impl Backend for MacBackend {
         let MacApp { panes, runner, result, .. } = state;
         let reports: Vec<Option<crate::FrameReport>> =
             panes.iter().filter(|p| !p.stage).map(|p| p.log.as_ref().map(FrameLog::report)).collect();
-        let lights = panes.iter().find(|p| !p.stage).map(|p| traffic_light_centres(&p.window)).unwrap_or_default();
+        let lights = panes.iter().filter(|p| !p.stage).map(|p| traffic_light_centres(&p.window)).find(|l| !l.is_empty()).unwrap_or_default();
         ACCESS.with(|cell| cell.borrow_mut().clear());
         for mut pane in panes {
             if let Clock::Link(link) = &pane.clock {

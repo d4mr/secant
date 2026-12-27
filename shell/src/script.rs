@@ -327,7 +327,8 @@ pub struct Outcome {
     /// Frame pacing and input latency of the target window over a
     /// [`Script::live`] run (or with `SECANT_FRAME_LOG` set).
     pub frames_report: Option<crate::FrameReport>,
-    /// Where the system put the target window's traffic lights at the end
+    /// Where the system put the first window's traffic lights (the first that
+    /// has them) at the end
     /// of the run: each button's centre, in window points from the top-left
     /// (empty where there are none, as headless).
     pub traffic_lights: Vec<(f32, f32)>,
