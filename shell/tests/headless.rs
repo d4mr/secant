@@ -94,3 +94,15 @@ fn a_panel_runs_its_hooks_each_time_it_comes_and_goes() {
     Shell::new().window(window, theme(), counter).script(script).headless().run().expect("the script runs");
     assert_eq!((shown.get(), hidden.get()), (2, 1));
 }
+
+#[test]
+fn a_hidden_window_keeps_nothing_running() {
+    let gone = std::rc::Rc::new(std::cell::Cell::new(0));
+    let count = gone.clone();
+    let settings = Window::new("Settings").size(320.0, 200.0).hidden().on_hide(move |_| count.set(count.get() + 1));
+    let script = Script::new().frames(1).target(1).with(|host| host.show()).frames(1).with(|host| host.hide()).target(0).with(|host| host.close()).frames(500);
+    let shell = Shell::new().window(Window::new("Palette").size(320.0, 200.0).panel(), theme(), counter).window(settings, theme(), counter);
+    let outcome = shell.script(script).headless().run().expect("it ends with the panel");
+    assert_eq!(gone.get(), 1);
+    assert!(outcome.frames < 100, "{} frames after the last window that counts", outcome.frames);
+}

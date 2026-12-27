@@ -167,7 +167,9 @@ impl Backend for HeadlessBackend {
             if runner.tick(&mut driver)? {
                 break;
             }
-            if driver.closed.iter().all(|c| *c) {
+            // One that comes and goes keeps nothing running by itself.
+            let away = |i: usize| driver.panes[i].window.hidden && driver.closed.contains(&true);
+            if (0..driver.closed.len()).all(|i| driver.closed[i] || away(i)) {
                 break;
             }
             if started.elapsed() > script.timeout {

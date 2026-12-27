@@ -179,6 +179,7 @@ pub struct Window {
     pub(crate) setup: Option<Setup>,
     pub(crate) on_key: Option<KeyHook>,
     pub(crate) panel: bool,
+    pub(crate) hidden: bool,
     pub(crate) remote: Option<Remote>,
     pub(crate) on_show: Option<ShowHook>,
     pub(crate) on_hide: Option<ShowHook>,
@@ -189,6 +190,11 @@ pub struct Window {
 }
 
 impl Window {
+    /// Whether it comes and goes, rather than being there from the start.
+    pub(crate) fn summoned(&self) -> bool {
+        self.panel || self.hidden
+    }
+
     pub fn new(title: impl Into<String>) -> Window {
         Window {
             title: title.into(),
@@ -205,6 +211,7 @@ impl Window {
             setup: None,
             on_key: None,
             panel: false,
+            hidden: false,
             remote: None,
             on_show: None,
             on_hide: None,
@@ -322,21 +329,43 @@ impl Window {
         self
     }
 
+    /// An ordinary window that is not there until it is asked for: the
+    /// settings of an app that is otherwise a [`panel`](Window::panel) or a
+    /// menu bar item.
+    ///
+    /// * [`Remote::show`], or [`Host::show`] from a hook, opens it, in front
+    ///   and with its app the active one. Asked for again, it comes to the
+    ///   front.
+    /// * Closing it, by its button or by cmd-W, only puts it away. Its state
+    ///   is kept, and so is where it was left.
+    /// * The app has a Dock icon and a menu bar while one is open, so it is
+    ///   found again with cmd-Tab like any window. When the last one goes,
+    ///   both go with it, and the app that was in front before is again.
+    ///
+    /// The shell's run does not wait for one that is away. Headless, it is
+    /// an ordinary window.
+    pub fn hidden(mut self) -> Self {
+        self.hidden = true;
+        self
+    }
+
     /// Show, hide and close this window from outside its hooks with `remote`.
     pub fn remote(mut self, remote: &Remote) -> Self {
         self.remote = Some(remote.clone());
         self
     }
 
-    /// Run each time a [`panel`](Window::panel) is about to come up, before
-    /// its first frame is drawn: clear the last query, take the focus.
+    /// Run each time a [`panel`](Window::panel) or a
+    /// [`hidden`](Window::hidden) window is about to come up, before its
+    /// first frame is drawn: clear the last query, take the focus.
     pub fn on_show(mut self, hook: impl Fn(&mut Host) + 'static) -> Self {
         self.on_show = Some(Rc::new(hook));
         self
     }
 
-    /// Run each time a [`panel`](Window::panel) has gone out of sight, for
-    /// whatever reason: asked to, or the keyboard went elsewhere. Put back
+    /// Run each time a [`panel`](Window::panel) or a
+    /// [`hidden`](Window::hidden) window has gone out of sight, for whatever
+    /// reason: asked to, closed, or the keyboard went elsewhere. Put back
     /// here what was taken only while it was up.
     pub fn on_hide(mut self, hook: impl Fn(&mut Host) + 'static) -> Self {
         self.on_hide = Some(Rc::new(hook));
@@ -442,13 +471,14 @@ impl Host<'_> {
         self.commands.push(Command::Close);
     }
 
-    /// Bring a [`panel`](Window::panel) up, with the keyboard.
+    /// Bring a [`panel`](Window::panel) or a [`hidden`](Window::hidden)
+    /// window up, with the keyboard.
     pub fn show(&mut self) {
         self.commands.push(Command::Show(None));
     }
 
-    /// Put a [`panel`](Window::panel) out of sight. The keyboard goes back
-    /// to the app in front.
+    /// Put a [`panel`](Window::panel) or a [`hidden`](Window::hidden) window
+    /// out of sight. The keyboard goes back to the app in front.
     pub fn hide(&mut self) {
         self.commands.push(Command::Hide);
     }

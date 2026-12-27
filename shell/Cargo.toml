@@ -131,3 +131,7 @@ harness = false
 [[test]]
 name = "homing_window"
 harness = false
+
+[[test]]
+name = "hidden_window"
+harness = false

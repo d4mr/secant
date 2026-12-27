@@ -20,7 +20,9 @@
 //!
 //! A window can also be a [`panel`](Window::panel): out of sight until it is
 //! summoned with a [`Remote`], over the app in front and without taking its
-//! place, as a launcher or a palette needs. One that is
+//! place, as a launcher or a palette needs. An ordinary one can be
+//! [`hidden`](Window::hidden) until it is asked for the same way, as an
+//! app's settings are. One that is
 //! [`homing`](Window::homing) can be moved, shows where it came from while
 //! it is, and holds on there.
 //!
