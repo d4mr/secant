@@ -44,6 +44,7 @@ use secant::prelude::*;
 use secant::{Clipboard, KeyPress, macos_input};
 
 use super::guides::Guides;
+use crate::feed::News;
 use crate::frames::{FrameLog, FrameSample};
 use crate::home::Move;
 use crate::remote::Ask;
@@ -875,6 +876,7 @@ fn draw(pane: &mut MacPane, dt: f32, target: Option<(f64, f64)>, drawable: Optio
     // drawn just before it gets it.
     let panel = pane.pane.window.panel && pane.up;
     pane.pane.ui.set_window_active(pane.scripted || panel || pane.window.isKeyWindow());
+    take_feeds(pane);
     pane.pane.ui.frame(w, h, dt);
     let mut present = None;
     // A scene the surface already shows is not presented again: it would
@@ -911,6 +913,28 @@ fn draw(pane: &mut MacPane, dt: f32, target: Option<(f64, f64)>, drawable: Optio
         }
     }
     access_update(index, &pane.pane.ui, pane.scale);
+}
+
+/// Hand the frames that came for this window to its renderer. Core does not
+/// count them as a change to the scene, so they ask to be presented here.
+fn take_feeds(pane: &mut MacPane) {
+    let Some(surface) = &mut pane.surface else { return };
+    for feed in &pane.pane.window.feeds {
+        let news = feed.bind(|texture, frame| match frame {
+            // SAFETY: the feed holds what keeps the surface alive.
+            Some(frame) => unsafe { surface.set_io_surface(texture, frame) },
+            None => {
+                surface.remove_texture(texture);
+                Ok(*texture)
+            }
+        });
+        if news != News::Nothing {
+            pane.shown = false;
+        }
+        if news == News::Shape {
+            pane.pane.ui.waker().wake();
+        }
+    }
 }
 
 /// Seconds on the clock `NSEvent.timestamp` and `CADisplayLink` use.
@@ -2294,6 +2318,7 @@ define_class!(
                         if let Some(remote) = &pane.pane.window.remote {
                             remote.disconnect();
                         }
+                        pane.pane.window.feeds.iter().for_each(crate::Feed::disconnect);
                     }
                 }
             });
@@ -2886,6 +2911,9 @@ impl Backend for MacBackend {
                 pane.pane.ui.set_wake_host(wake_host(index, sel!(secantWake:)));
                 if let Some(remote) = &pane.pane.window.remote {
                     remote.connect(wake_host(index, sel!(secantRemote:)));
+                }
+                for feed in &pane.pane.window.feeds {
+                    feed.connect(wake_host(index, sel!(secantWake:)));
                 }
                 let waker = pane.pane.ui.waker();
                 pane.pane.ui.set_speller(super::spelling::Spelling::new(waker));

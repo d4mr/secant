@@ -181,6 +181,8 @@ pub struct Window {
     pub(crate) panel: bool,
     pub(crate) hidden: bool,
     pub(crate) remote: Option<Remote>,
+    #[cfg(target_vendor = "apple")]
+    pub(crate) feeds: Vec<crate::Feed>,
     pub(crate) on_show: Option<ShowHook>,
     pub(crate) on_hide: Option<ShowHook>,
     pub(crate) homing: bool,
@@ -213,6 +215,8 @@ impl Window {
             panel: false,
             hidden: false,
             remote: None,
+            #[cfg(target_vendor = "apple")]
+            feeds: Vec::new(),
             on_show: None,
             on_hide: None,
             homing: false,
@@ -353,6 +357,14 @@ impl Window {
     /// Show, hide and close this window from outside its hooks with `remote`.
     pub fn remote(mut self, remote: &Remote) -> Self {
         self.remote = Some(remote.clone());
+        self
+    }
+
+    /// Take the frames of `feed`, for its picture in this window's view: a
+    /// camera, a video. A window can have several.
+    #[cfg(target_vendor = "apple")]
+    pub fn feed(mut self, feed: &crate::Feed) -> Self {
+        self.feeds.push(feed.clone());
         self
     }
 

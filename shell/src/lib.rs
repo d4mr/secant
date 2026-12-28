@@ -42,6 +42,8 @@ mod readme {}
 pub mod args;
 mod backend;
 mod bench;
+#[cfg(target_vendor = "apple")]
+mod feed;
 mod frames;
 #[doc(hidden)]
 pub mod gpu_load;
@@ -52,6 +54,8 @@ mod script;
 pub mod stage;
 mod window;
 
+#[cfg(target_vendor = "apple")]
+pub use feed::Feed;
 pub use frames::{FrameReport, ShownSeconds};
 
 /// Why a live run cannot work now: the session's screen is locked, which

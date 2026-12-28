@@ -92,6 +92,10 @@ block2 = "0.6"
 secant-kit = { path = "../kit" }
 png = "0.18"
 
+# Real IOSurfaces to hand to a feed (tests/feed.rs).
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+core-foundation = "0.10"
+
 [[test]]
 name = "window"
 harness = false

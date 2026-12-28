@@ -67,6 +67,30 @@ impl Panes {
     }
 }
 
+#[cfg(target_vendor = "apple")]
+impl Panes {
+    /// Hand the frames that came for each window to the renderer.
+    fn take_feeds(&mut self) -> Result<(), String> {
+        for i in 0..self.panes.len() {
+            for feed in self.panes[i].window.feeds.clone() {
+                let gpu = self.gpu()?;
+                let news = feed.bind(|texture, frame| match frame {
+                    // SAFETY: the feed holds what keeps the surface alive.
+                    Some(frame) => unsafe { gpu.set_io_surface(texture, frame) },
+                    None => {
+                        gpu.remove_texture(texture);
+                        Ok(*texture)
+                    }
+                });
+                if news == crate::feed::News::Shape {
+                    self.panes[i].ui.waker().wake();
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Driver for Panes {
     fn count(&self) -> usize {
         self.panes.len()
@@ -159,6 +183,8 @@ impl Backend for HeadlessBackend {
         let mut runner = Runner::new(&script);
         let started = Instant::now();
         loop {
+            #[cfg(target_vendor = "apple")]
+            driver.take_feeds()?;
             for pane in &mut driver.panes {
                 let (w, h) = (pane.window.size.0 as f32, pane.window.size.1 as f32);
                 pane.ui.set_pixel_scale(driver.scale);
