@@ -77,6 +77,7 @@ Each is a builder that turns into an `El`, with its role, label and keys.
 | `toggle`, `checkbox`, `segmented` | with arrow keys where they apply |
 | `list_row(cx, title)`, `tab_item(cx, name, title)` | rows with icons, details and close buttons |
 | `menu(cx)`, `tooltip(cx, line)`, `toast(cx, title, detail)` | float them with core's layers |
+| `keycaps(cx, &["⌘", ","], height)`, `shortcut(cx, "⇧⌘J", height)` | a shortcut as the keys it is, each symbol in the middle of its cap |
 | `badge`, `progress`, `spinner`, `scroll_thumb` | |
 | `card(cx)`, `panel(cx, material)`, `divider(cx)` | |
 | `notice(cx, name, title)` | a pill that opens into a panel |

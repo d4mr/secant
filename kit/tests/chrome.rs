@@ -5940,7 +5940,7 @@ fn inline_command_bar_hangs_its_results_from_a_still_head() {
     let rest = ui.rect_of_key("page-bar").expect("the bar");
     let below = ui.rect_of_key("below").expect("what is under it");
     assert_eq!((rest[2], rest[3]), (640.0, CommandBar::HEAD), "as wide as its slot, one head tall");
-    assert!(ui.find_label("⌘T").is_some(), "the hint shows the keys it was given");
+    assert!(ui.find_label("Command T").is_some(), "the hint shows the keys it was given");
     assert!(nodes(&ui).iter().all(|n| n["role"] != "dialog"), "it is the page's field, not a dialog over it");
 
     // A press on the glyph, beside the words, brings the keyboard in.

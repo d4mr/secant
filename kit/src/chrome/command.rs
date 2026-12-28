@@ -10,6 +10,7 @@ use secant::Id;
 use secant::prelude::*;
 use secant::theme::Theme;
 
+use crate::keys::shortcut;
 use super::{Glyph, candy_rim, contact_shadow, glaze, mark};
 use crate::behave::Popup;
 use crate::{Kit, Themed};
@@ -305,19 +306,8 @@ impl CommandBar {
     }
 }
 
-/// Keys as a keycap: a row's shortcut, the head's hint.
-fn keycap(t: &Theme, g: super::Glaze, keys: String) -> El {
-    row()
-        .height(22.0)
-        .padding_xy(7.0, 0.0)
-        .radius(6.0)
-        .squircle()
-        .align(Align::Center)
-        .fill(g.well)
-        .hairline(candy_rim(t))
-        .border_place(BorderPlace::Inside)
-        .child(text(keys).font_size(11.5).weight(500.0).ink(Ink::Quiet))
-}
+/// How tall the keys of a row's shortcut and the head's hint are.
+const KEYS: f32 = 20.0;
 
 impl From<CommandBar> for El {
     fn from(b: CommandBar) -> El {
@@ -431,7 +421,7 @@ impl From<CommandBar> for El {
             .child(search_slot)
             .child(words);
         if let Some(keys) = b.hint {
-            head = head.child(keycap(t, g, keys).decorative());
+            head = head.child(shortcut(t, &keys, KEYS).decorative());
         }
         if inline {
             // The whole head is the field's: a press beside the words (the
@@ -538,13 +528,18 @@ impl From<CommandBar> for El {
             } else {
                 line = line.fill(Paint::Clear);
             }
+            // The keys are read with the row, not as a picture in it.
+            let said: Vec<&str> = [&r.detail, &r.shortcut].into_iter().flatten().map(String::as_str).collect();
+            if !said.is_empty() {
+                line = line.description(said.join(", "));
+            }
             if let Some(detail) = r.detail {
-                line = line.description(detail.clone()).child(text(detail).font_size(12.5).ink(Ink::Faint).fade_end(28.0).grow());
+                line = line.child(text(detail).font_size(12.5).ink(Ink::Faint).fade_end(28.0).grow());
             } else {
                 line = line.child(el().grow());
             }
             if let Some(keys) = r.shortcut {
-                line = line.child(keycap(t, g, keys));
+                line = line.child(shortcut(t, &keys, KEYS).decorative());
             } else {
                 // Keep the trailing tag and weight identical on hover/select
                 // (brightening ink only) so titles never jump horizontally.

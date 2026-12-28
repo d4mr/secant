@@ -432,7 +432,8 @@ fn shapes(which: Glyph) -> Vec<Shape> {
         Glyph::Search => vec![stroke("M17 11 A6 6 0 1 1 5 11 A6 6 0 1 1 17 11 Z M15.5 15.5 L20 20")],
         Glyph::Folder => vec![folder_shape(0.0)],
         Glyph::FolderOpen => vec![folder_shape(1.0)],
-        Glyph::Download => vec![stroke("M12 4 L12 15 M7 10.5 L12 15.5 L17 10.5 M5 19.5 L19 19.5")],
+        // An arrow into an open tray, whose foot has the frame's corners.
+        Glyph::Download => vec![stroke("M12 3.8 L12 14.6 M7.6 10.4 L12 14.8 L16.4 10.4 M4 14.6 L4 15.8 C4 19.2 4.8 20 8.2 20 L15.8 20 C19.2 20 20 19.2 20 15.8 L20 14.6")],
         // Cut a third of the way in.
         Glyph::Sidebar => vec![frame_split(9.2)],
         Glyph::More => vec![fill("M7.5 12 A1.5 1.5 0 1 1 4.5 12 A1.5 1.5 0 1 1 7.5 12 Z M13.5 12 A1.5 1.5 0 1 1 10.5 12 A1.5 1.5 0 1 1 13.5 12 Z M19.5 12 A1.5 1.5 0 1 1 16.5 12 A1.5 1.5 0 1 1 19.5 12 Z")],
@@ -523,8 +524,8 @@ fn shapes(which: Glyph) -> Vec<Shape> {
         Glyph::BookmarkAdd => vec![bookmark().move_to(12.0, 7.0).line_to(12.0, 12.0).move_to(9.5, 9.5).line_to(14.5, 9.5).stroke(STROKE)],
         Glyph::SpaceNew => vec![stroke("M20 12 A8 8 0 1 1 4 12 A8 8 0 1 1 20 12 Z M12 8.6 L12 15.4 M8.6 12 L15.4 12")],
         Glyph::WindowNew => vec![frame().move_to(12.0, 8.7).line_to(12.0, 15.3).move_to(8.7, 12.0).line_to(15.3, 12.0).stroke(STROKE)],
-        // `Reload` mirrored, with hands.
-        Glyph::History => vec![stroke("M4.5 12 A7.5 7.5 0 1 0 7.1 6.3"), stroke("M6.6 2.9 L6.6 6.8 L10.5 6.8"), stroke("M12 8.2 L12 12.2 L14.8 13.8")],
+        // A clock whose rim runs back into its arrow, one line.
+        Glyph::History => vec![stroke("M3.8 12.6 A8.2 8.2 0 1 0 4 8.9 M4 4.6 L4 8.9 L8.3 8.9 M12 7.7 L12 12.2 L15 14")],
         Glyph::Library => vec![fill(LIBRARY_BIN), fill(LIBRARY_CLOUD), fill(LIBRARY_WEDGE), Path::circle(LIBRARY_DOT[0], LIBRARY_DOT[1], LIBRARY_DOT[2]).fill()],
         Glyph::TabNext => vec![stroke("M4 12 L15.2 12 M10.9 7.7 L15.2 12 L10.9 16.3 M19.6 6.4 L19.6 17.6")],
         Glyph::TabPrevious => vec![stroke("M20 12 L8.8 12 M13.1 7.7 L8.8 12 L13.1 16.3 M4.4 6.4 L4.4 17.6")],
@@ -532,19 +533,20 @@ fn shapes(which: Glyph) -> Vec<Shape> {
         Glyph::ZoomOut => vec![magnifier("M8 11 L14 11")],
         Glyph::ZoomActual => vec![magnifier("M9.6 9.2 L11.4 7.8 L11.4 14.2")],
         Glyph::PictureInPicture => vec![frame().stroke(STROKE), squircle([11.0, 11.2, 17.4, 16.6], 2.0).fill()],
-        // A circle whose radius swells eight times round, and its hub.
+        // Eight teeth and a hub: a circle whose radius swells eight times
+        // round, each swell flattened into a tooth, with a gap at the top.
         Glyph::Cog => {
-            let (lobes, steps) = (8.0, 96);
+            let (teeth, steps) = (8.0, 192);
             let at = |i: usize| {
                 let turn = i as f32 / steps as f32 * std::f32::consts::TAU;
-                let r = 7.4 + 1.1 * (lobes * turn).cos();
+                let r = 7.45 - 1.1 * (1.8 * (teeth * turn).cos()).tanh();
                 (12.0 + r * turn.cos(), 12.0 + r * turn.sin())
             };
             let mut rim = Path::new().move_to(at(0).0, at(0).1);
             for i in 1..steps {
                 rim = rim.line_to(at(i).0, at(i).1);
             }
-            vec![rim.close().stroke(STROKE), Path::circle(12.0, 12.0, 2.7).stroke(STROKE)]
+            vec![rim.close().stroke(STROKE), Path::circle(12.0, 12.0, 2.9).stroke(STROKE)]
         }
         Glyph::Grid => [[3.6, 3.6], [13.0, 3.6], [3.6, 13.0], [13.0, 13.0]].iter().map(|&[x, y]| squircle([x, y, x + 7.4, y + 7.4], 2.7).fill()).collect(),
         Glyph::Compass => vec![

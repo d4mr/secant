@@ -23,8 +23,8 @@
 //! * Components: [`button`], [`text_field`], [`list_row`], [`segmented`],
 //!   [`toggle`], [`checkbox`], [`card`], [`panel`], [`divider`], the
 //!   expanding [`notice`], and small parts: [`icon_button`], [`tab_item`],
-//!   [`menu`], [`tooltip`], [`toast`], [`badge`], [`progress`], [`spinner`],
-//!   [`scroll_thumb`].
+//!   [`menu`], [`tooltip`], [`toast`], [`badge`], [`keycaps`], [`progress`],
+//!   [`spinner`], [`scroll_thumb`].
 //! * Resting controls live in their surface ([`in_surface`]: a wash and a
 //!   hairline); depth and gloss are for what floats above it.
 //!
@@ -62,6 +62,7 @@ pub mod chrome;
 mod components;
 mod elevation;
 mod finish;
+mod keys;
 mod material;
 mod notice;
 mod parts;
@@ -69,6 +70,7 @@ mod parts;
 pub use components::{
     Button, ListRow, Size, TextField, Variant, button, card, checkbox, divider, list_row, panel, segmented, text_field, toggle,
 };
+pub use keys::{keycaps, shortcut};
 pub use notice::{GRACE as NOTICE_GRACE, NOTICE_GROUP, Notice, OPEN_HEIGHT as NOTICE_OPEN_HEIGHT, PILL_HEIGHT as NOTICE_PILL_HEIGHT, notice};
 pub use parts::{Menu, SPINNER_PERIOD, TabItem, badge, icon_button, menu, progress, scroll_thumb, spinner, tab_item, toast, tooltip, tooltip_with_keys};
 pub use elevation::{elevation_shadows, floating_shadows, lifted};
@@ -172,7 +174,7 @@ impl Kit for El {
 pub mod prelude {
     pub use crate::{
         Button, Finish, Gloss, Kit, ListRow, Material, Menu, NOTICE_GROUP, Notice, Size, TabItem, TextField, Themed, Variant, badge, button,
-        card, checkbox, divider, icon_button, list_row, menu, notice, panel, progress, scroll_thumb, segmented, spinner,
+        card, checkbox, divider, icon_button, keycaps, list_row, menu, notice, panel, progress, scroll_thumb, segmented, spinner,
         tab_item, text_field, toast, toggle, tooltip,
     };
 }
