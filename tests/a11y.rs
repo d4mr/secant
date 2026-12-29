@@ -837,6 +837,52 @@ fn headings_sliders_and_actions() {
     }
 }
 
+/// The tree's JSON says what the accessibility tree says: a heading's level,
+/// and an element's own actions and context menu.
+#[test]
+fn json_carries_heading_level_and_actions() {
+    let mut ui = Ui::new(theme(), |_| {
+        column()
+            .child(text("Library").heading(1))
+            .child(
+                el().size(100.0, 20.0).role(Role::Tab).label("Wikipedia").on_press(|_| {})
+                    .action("Close tab", |_| {}).action("Pin tab", |_| {}).on_context_menu(|_, _| {}),
+            )
+            .child(el().size(100.0, 20.0).label("Off").action("No", |_| {}).disabled(true))
+    });
+    ui.settle(W, H, DT, 20);
+    let tree = ui.tree_json();
+    let nodes = tree["nodes"].as_array().unwrap();
+    let find = |label: &str| {
+        nodes.iter().find(|n| n["label"] == label || n["text"] == label).unwrap_or_else(|| panic!("no {label} in {tree}"))
+    };
+    assert_eq!(find("Library")["heading"], 1);
+    let tab = find("Wikipedia");
+    assert_eq!(tab["actions"], serde_json::json!(["Close tab", "Pin tab"]));
+    assert_eq!(tab["menu"], true);
+    assert!(find("Off").get("actions").is_none(), "a disabled element offers none");
+}
+
+/// What the macOS adapter is given: AccessKit has no heading level there and
+/// maps `Role::Heading` to a role that is not `AXHeading`, so a heading
+/// goes as `Role::DocSubtitle` with its level as its value, as WebKit does
+/// before macOS 26. The node keeps its level.
+#[test]
+fn macos_tree_gives_a_heading_its_level() {
+    let mut ui = Ui::new(theme(), |_| {
+        column().child(text("Library").heading(2)).child(el().size(80.0, 20.0).label("Plain"))
+    });
+    ui.settle(W, H, DT, 20);
+    let mut bridge = Bridge::new();
+    let mac = secant::a11y::for_macos(bridge.update(&ui).expect("a tree"));
+    let heading = mac.nodes.iter().find(|(_, node)| node.label() == Some("Library")).expect("the heading");
+    assert_eq!(heading.1.role(), Kind::DocSubtitle);
+    assert_eq!(heading.1.level(), Some(2), "the level is still there");
+    assert_eq!(heading.1.numeric_value(), Some(2.0));
+    let plain = mac.nodes.iter().find(|(_, node)| node.label() == Some("Plain")).expect("the plain element");
+    assert_ne!(plain.1.role(), Kind::DocSubtitle);
+}
+
 /// What a handler announces reaches the reader once, as a live node of its
 /// own that the next update takes away.
 #[test]

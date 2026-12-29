@@ -52,6 +52,7 @@
 //! factor ([`Bridge::set_scale`]) that turns them into the physical pixels
 //! AccessKit works in.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -139,6 +140,14 @@ pub struct Announcement {
 const ROOT: NodeId = NodeId(0);
 const TOOLKIT: &str = "Secant";
 
+thread_local! {
+    /// Node ids, shared by the bridges of a thread. Each tree is still its
+    /// own; an id is only looked up inside it. A platform adapter that has
+    /// to patch an element it was handed (`a11y::macos`) can then find the
+    /// node it stands for by its id alone.
+    static NEXT_NODE: Cell<u64> = const { Cell::new(1) };
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Key {
     Element(String),
@@ -164,7 +173,6 @@ enum Target {
 pub struct Bridge {
     ids: HashMap<Key, NodeId>,
     targets: HashMap<NodeId, Target>,
-    next: u64,
     sent: HashMap<NodeId, Node>,
     focus: NodeId,
     scale: f64,
@@ -186,7 +194,6 @@ impl Bridge {
         Bridge {
             ids: HashMap::new(),
             targets: HashMap::new(),
-            next: 1,
             sent: HashMap::new(),
             focus: ROOT,
             scale: 1.0,
@@ -274,10 +281,24 @@ impl Bridge {
         if let Some(&id) = self.ids.get(&key) {
             return id;
         }
-        let id = NodeId(self.next);
-        self.next += 1;
+        let id = NodeId(NEXT_NODE.with(|next| {
+            let id = next.get();
+            next.set(id + 1);
+            id
+        }));
         self.ids.insert(key, id);
         id
+    }
+
+    /// A node's own actions (`.action(..)`) and whether it has a context
+    /// menu, from the last tree sent. The macOS adapter cannot read either
+    /// from AccessKit, so it asks for them here.
+    #[cfg(all(target_os = "macos", feature = "macos-embed"))]
+    pub(crate) fn node_actions(&self, id: NodeId) -> Option<(Vec<String>, bool)> {
+        let node = self.sent.get(&id)?;
+        let actions: Vec<String> = node.custom_actions().iter().map(|action| action.description.to_string()).collect();
+        let menu = node.supports_action(Action::ShowContextMenu);
+        (!actions.is_empty() || menu).then_some((actions, menu))
     }
 
     /// Every node of the current tree, root first, and the focused node.
@@ -601,6 +622,32 @@ impl Bridge {
 
 fn tree() -> Tree {
     Tree { root: ROOT, toolkit_name: Some(TOOLKIT.into()), toolkit_version: Some(env!("CARGO_PKG_VERSION").into()) }
+}
+
+/// The tree as AccessKit's macOS adapter takes it, which `a11y::macos`
+/// sends in place of the bridge's own:
+///
+/// * AccessKit gives `Role::Heading` the role `Heading`, which is not an
+///   accessibility role (`AXHeading` is), and leaves its level to the
+///   platform. A heading becomes `Role::DocSubtitle` (which AccessKit maps
+///   to `AXHeading`), with its level as its value, as WebKit exposes one
+///   before macOS 26.
+///
+/// The node keeps its level; only the role and the value change.
+pub fn for_macos(mut update: TreeUpdate) -> TreeUpdate {
+    for (_, node) in &mut update.nodes {
+        if node.role() != Kind::Heading {
+            continue;
+        }
+        node.set_role(Kind::DocSubtitle);
+        if let Some(level) = node.level()
+            && node.value().is_none()
+            && node.numeric_value().is_none()
+        {
+            node.set_numeric_value(level as f64);
+        }
+    }
+    update
 }
 
 /// The nodes in the order they were written, each before what is in it. A

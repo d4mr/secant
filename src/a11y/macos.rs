@@ -37,14 +37,33 @@
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
-use std::ptr::null_mut;
-use std::rc::Rc;
+use std::mem;
+use std::ptr::{self, null_mut};
+use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 use accesskit_macos::{Adapter, NSPoint, QueuedEvents, SubclassingAdapter};
+use block2::RcBlock;
+use objc2::ffi;
+use objc2::rc::Retained;
+use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Sel};
+use objc2::{AnyThread, sel};
+use objc2_app_kit::NSAccessibilityCustomAction;
+use objc2_foundation::{NSArray, NSString};
 
 use super::Bridge;
-use super::accesskit::{ActionHandler, ActionRequest, ActivationHandler, TreeUpdate};
+use super::accesskit::{Action, ActionData, ActionHandler, ActionRequest, ActivationHandler, NodeId, TreeId, TreeUpdate};
+use super::for_macos;
 use crate::ui::Ui;
+
+/// What a context menu is called in VoiceOver's list of actions, as on iOS.
+const SHOW_MENU: &str = "Show menu";
+
+thread_local! {
+    /// The trees of this thread whose views are alive: what the element
+    /// methods `install` adds look a node's actions up in.
+    static LIVE: RefCell<Vec<Weak<Tree>>> = const { RefCell::new(Vec::new()) };
+}
 
 /// The tree's state, shared with the handlers the adapter owns.
 struct Tree {
@@ -56,6 +75,8 @@ struct Tree {
     /// re-enter it.
     activating: Cell<bool>,
     wake: Box<dyn Fn()>,
+    /// Requests this tree's elements take, for the next frame.
+    requests: Rc<RefCell<Vec<ActionRequest>>>,
 }
 
 impl Tree {
@@ -67,7 +88,7 @@ impl Tree {
             self.activating.set(true);
             lend(&mut |ui, scale| {
                 bridge.set_scale(scale);
-                full = Some(bridge.full(ui));
+                full = Some(for_macos(bridge.full(ui)));
             });
             self.activating.set(false);
         }
@@ -84,12 +105,19 @@ impl Tree {
         let mut bridge = self.bridge.try_borrow_mut().ok()?;
         bridge.set_scale(scale);
         if self.owe_full.replace(false) {
-            return Some(bridge.full(ui));
+            return Some(for_macos(bridge.full(ui)));
         }
         if !bridge.started() {
             return None;
         }
-        bridge.update(ui)
+        bridge.update(ui).map(for_macos)
+    }
+
+    /// Send an action from VoiceOver as the matching input: for the next
+    /// frame, and ask for one.
+    fn request(&self, request: ActionRequest) {
+        self.requests.borrow_mut().push(request);
+        (self.wake)();
     }
 }
 
@@ -233,6 +261,7 @@ impl MacAccess {
         }
         drop(platform);
         self.events.borrow_mut().extend(events);
+        install();
     }
 
     /// The view gained or lost keyboard focus.
@@ -255,6 +284,7 @@ impl MacAccess {
     /// Post the queued notifications. Call with no borrow held: VoiceOver
     /// may ask for the tree while they are posted.
     pub fn raise_events(&self) {
+        install();
         let events = std::mem::take(&mut *self.events.borrow_mut());
         for events in events {
             events.raise();
@@ -288,20 +318,152 @@ impl MacAccess {
         let mut platform = self.platform.try_borrow_mut().ok()?;
         let Platform::Forwarded(adapter) = &mut *platform else { return None };
         let mut activation = Activation { tree: self.tree.clone(), lend };
-        Some(ask(adapter, &mut activation))
+        let answer = ask(adapter, &mut activation);
+        install();
+        Some(answer)
     }
 }
 
 type Parts = (Rc<Tree>, Rc<RefCell<Vec<ActionRequest>>>, Requests);
 
 fn parts(wake: impl Fn() + 'static) -> Parts {
+    let requests: Rc<RefCell<Vec<ActionRequest>>> = Rc::default();
     let tree = Rc::new(Tree {
         bridge: RefCell::new(Bridge::new()),
         owe_full: Cell::new(false),
         activating: Cell::new(false),
         wake: Box::new(wake),
+        requests: requests.clone(),
     });
-    let requests: Rc<RefCell<Vec<ActionRequest>>> = Rc::default();
+    LIVE.with(|live| live.borrow_mut().push(Rc::downgrade(&tree)));
     let handler = Requests { queue: requests.clone(), tree: tree.clone() };
     (tree, requests, handler)
+}
+
+/// What platform element's node this is, and what actions it has.
+///
+/// `accesskit_macos` gives its elements the class `AccessKitNode`, whose
+/// one instance variable (`ivars`) holds `{ context: Weak<..>, node_id }`
+/// in the version this crate builds against. Each word is tried as the
+/// node id: only one that names a node of a live tree counts, anything
+/// else is no node.
+fn node_actions(object: *mut AnyObject) -> Option<Actions> {
+    // SAFETY: the object is an `AnyObject` a platform method was called on;
+    // the ivar and its offset are asked for by name, not assumed.
+    let class = AnyClass::get(c"AccessKitNode")?;
+    let ivar = class.instance_variable(c"ivars")?;
+    // The encoding's first number is the ivar's size in bytes; the fields
+    // are three words wide in this version.
+    let encoding = ivar.type_encoding().to_bytes();
+    let size: usize = std::str::from_utf8(encoding.get(1..)?).ok()?.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()?;
+    if size < 24 {
+        return None;
+    }
+    // SAFETY: the ivar is in this instance and at least 24 bytes wide; its
+    // words are read unaligned.
+    let words = unsafe { (object as *mut u8).add(ivar.offset() as usize) as *const u64 };
+    for at in 0..3 {
+        // SAFETY: `at` is inside the ivar.
+        let id = NodeId(unsafe { words.add(at).read_unaligned() });
+        let found = LIVE.with(|live| {
+            let mut live = live.borrow_mut();
+            live.retain(|tree| tree.strong_count() > 0);
+            live.iter().find_map(|weak| {
+                let tree = weak.upgrade()?;
+                let (names, menu) = {
+                    let bridge = tree.bridge.try_borrow().ok()?;
+                    bridge.node_actions(id)?
+                };
+                Some(Actions { tree, node: id, names, menu })
+            })
+        });
+        if found.is_some() {
+            return found;
+        }
+    }
+    None
+}
+
+/// A node's own actions and its menu, and the tree they belong to.
+struct Actions {
+    tree: Rc<Tree>,
+    node: NodeId,
+    names: Vec<String>,
+    menu: bool,
+}
+
+fn custom_action(name: &str, tree: &Rc<Tree>, node: NodeId, action: Action, data: Option<ActionData>) -> Retained<NSAccessibilityCustomAction> {
+    let tree = Rc::downgrade(tree);
+    let block = RcBlock::new(move || -> Bool {
+        let Some(tree) = tree.upgrade() else { return Bool::NO };
+        tree.request(ActionRequest { action, target_tree: TreeId::ROOT, target_node: node, data: data.clone() });
+        Bool::YES
+    });
+    // `initWithName:handler:` copies the block, which only touches the
+    // main thread's tree.
+    NSAccessibilityCustomAction::initWithName_handler(NSAccessibilityCustomAction::alloc(), &NSString::from_str(name), Some(&block))
+}
+
+/// `accessibilityCustomActions`: the element's `.action(..)`s, in order,
+/// then its context menu.
+///
+/// `accesskit_macos` 0.26 maps no custom actions and no
+/// `Action::ShowContextMenu`, so this is added to its element class.
+unsafe extern "C" fn custom_actions(object: *mut AnyObject, _cmd: Sel) -> *mut AnyObject {
+    let Some(actions) = node_actions(object) else { return null_mut() };
+    let mut list: Vec<Retained<NSAccessibilityCustomAction>> = Vec::with_capacity(actions.names.len() + usize::from(actions.menu));
+    for (at, name) in actions.names.iter().enumerate() {
+        list.push(custom_action(name, &actions.tree, actions.node, Action::CustomAction, Some(ActionData::CustomAction(at as i32))));
+    }
+    if actions.menu {
+        list.push(custom_action(SHOW_MENU, &actions.tree, actions.node, Action::ShowContextMenu, None));
+    }
+    let array = NSArray::from_retained_slice(&list);
+    Retained::autorelease_return(array).cast()
+}
+
+static INSTALLED: AtomicBool = AtomicBool::new(false);
+static ORIGINAL_ALLOWED: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+
+/// `isAccessibilitySelectorAllowed:`: let `accessibilityCustomActions`
+/// through on the elements that have actions, as the class does for the
+/// selectors it implements itself.
+unsafe extern "C" fn selector_allowed(object: *mut AnyObject, cmd: Sel, selector: Sel) -> bool {
+    if selector == sel!(accessibilityCustomActions) && node_actions(object).is_some() {
+        return true;
+    }
+    let original = ORIGINAL_ALLOWED.load(Ordering::Relaxed);
+    if original.is_null() {
+        return false;
+    }
+    // SAFETY: the implementation `install` replaced, with the signature of
+    // `-[PlatformNode isAccessibilitySelectorAllowed:]`.
+    let original: unsafe extern "C" fn(*mut AnyObject, Sel, Sel) -> bool = unsafe { mem::transmute(original) };
+    unsafe { original(object, cmd, selector) }
+}
+
+/// Teach AccessKit's macOS element class to answer
+/// `accessibilityCustomActions`. `accesskit_macos` makes the class when
+/// the first element is asked for, so this is tried until it is there.
+fn install() {
+    if INSTALLED.load(Ordering::Relaxed) {
+        return;
+    }
+    let Some(class) = AnyClass::get(c"AccessKitNode") else { return };
+    // SAFETY: the class is AccessKit's own element class; the method is
+    // new and its encoding is a method returning an object (`@@:`), and
+    // the selector check keeps its signature.
+    unsafe {
+        let custom: unsafe extern "C" fn(*mut AnyObject, Sel) -> *mut AnyObject = custom_actions;
+        ffi::class_addMethod(ptr::from_ref(class).cast_mut(), sel!(accessibilityCustomActions), mem::transmute::<_, Imp>(custom), c"@@:".as_ptr());
+        let method = ffi::class_getInstanceMethod(ptr::from_ref(class), sel!(isAccessibilitySelectorAllowed:));
+        if let Some(method) = method.as_ref()
+            && let Some(original) = ffi::method_getImplementation(method)
+        {
+            ORIGINAL_ALLOWED.store(original as *mut c_void, Ordering::Relaxed);
+            let allowed: unsafe extern "C" fn(*mut AnyObject, Sel, Sel) -> bool = selector_allowed;
+            ffi::method_setImplementation(method, mem::transmute::<_, Imp>(allowed));
+        }
+    }
+    INSTALLED.store(true, Ordering::Relaxed);
 }

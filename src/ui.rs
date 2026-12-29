@@ -4283,6 +4283,17 @@ impl Ui {
                 if self.hovered.iter().any(|(path, _)| *path == node.path) {
                     entry["hovered"] = json!(true);
                 }
+                if let Some(extra) = node.a11y.as_deref() {
+                    if let Some(level) = extra.level {
+                        entry["heading"] = json!(level);
+                    }
+                    if !extra.actions.is_empty() && !node.disabled {
+                        entry["actions"] = json!(extra.actions.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>());
+                    }
+                }
+                if node.a11y_has_menu() {
+                    entry["menu"] = json!(true);
+                }
                 if node.focusable {
                     entry["focusable"] = json!(true);
                 }

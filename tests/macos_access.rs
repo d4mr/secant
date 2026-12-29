@@ -20,20 +20,68 @@ fn main() {
     const H: f32 = 200.0;
     const DT: f32 = 1.0 / 120.0;
 
+    #[derive(Clone, Default)]
+    struct Said(Vec<String>);
+
     fn app(cx: &mut Cx) -> El {
         let count = cx.state("count", || 0u32);
         let n = count.get(cx);
         column().fill_width().fill_height().gap(8.0).children([
             el().size(120.0, 32.0).role(Role::Button).label("Count").focusable().on_press(move |act| count.set(act, n + 1)),
             text(format!("pressed {n}")),
+            text("Heading").heading(2),
+            el().size(80.0, 24.0).role(Role::Button).label("Tab").on_press(|_| {})
+                .action("Close tab", |act| act.update::<Said>(|s| s.0.push("close".into())))
+                .on_context_menu(|act, _| act.update::<Said>(|s| s.0.push("menu".into()))),
         ])
     }
 
     fn new_ui() -> Ui {
         let theme = ThemeSpec { seed: Seed::new(0.2, 0.8, 283.0), appearance: Appearance::Dark };
         let mut ui = Ui::new(theme, app);
+        ui.provide(Said::default());
         ui.frame(W, H, DT);
         ui
+    }
+
+    fn attribute(object: &AnyObject, selector: &str) -> String {
+        // SAFETY: an NSAccessibility getter returning an NSString or NSNumber.
+        unsafe {
+            let value: Option<Retained<AnyObject>> = match selector {
+                "role" => msg_send![object, accessibilityRole],
+                _ => msg_send![object, accessibilityValue],
+            };
+            value
+                .map(|v| {
+                    let description: Retained<AnyObject> = msg_send![&*v, description];
+                    let utf8: *const std::ffi::c_char = msg_send![&*description, UTF8String];
+                    std::ffi::CStr::from_ptr(utf8).to_string_lossy().into_owned()
+                })
+                .unwrap_or_default()
+        }
+    }
+
+    fn custom_actions(object: &AnyObject) -> Vec<Retained<AnyObject>> {
+        // SAFETY: the custom actions of an accessibility element.
+        unsafe {
+            let allowed: bool = msg_send![object, isAccessibilitySelectorAllowed: objc2::sel!(accessibilityCustomActions)];
+            if !allowed {
+                return Vec::new();
+            }
+            let array: Option<Retained<AnyObject>> = msg_send![object, accessibilityCustomActions];
+            let Some(array) = array else { return Vec::new() };
+            let n: usize = msg_send![&*array, count];
+            (0..n).map(|i| msg_send![&*array, objectAtIndex: i]).collect()
+        }
+    }
+
+    fn action_name(action: &AnyObject) -> String {
+        // SAFETY: a custom action's name.
+        unsafe {
+            let name: Retained<AnyObject> = msg_send![action, name];
+            let utf8: *const std::ffi::c_char = msg_send![&*name, UTF8String];
+            std::ffi::CStr::from_ptr(utf8).to_string_lossy().into_owned()
+        }
     }
 
     fn new_view() -> Retained<AnyObject> {
@@ -123,6 +171,26 @@ fn main() {
         let button = find(&root, "Count");
         check(button.is_some(), "the button is in the tree");
         let button = button.expect("checked");
+
+        // A heading is AXHeading with its level as its value, as WebKit
+        // gives one before macOS 26.
+        let heading = find(&root, "Heading").expect("the heading is in the tree");
+        check(attribute(&heading, "role") == "AXHeading", "the heading's role is AXHeading");
+        check(attribute(&heading, "value") == "2", "and its level is its value");
+
+        // An element's own actions, and its menu, are VoiceOver's custom
+        // actions on it, and invoking one runs its handler.
+        let tab = find(&root, "Tab").expect("the tab is in the tree");
+        let actions = custom_actions(&tab);
+        let names: Vec<String> = actions.iter().map(|action| action_name(action)).collect();
+        check(names == ["Close tab", "Show menu"], "the tab lists its own actions");
+        // SAFETY: the action's handler block takes no arguments.
+        let handler: *mut block2::DynBlock<dyn Fn() -> objc2::runtime::Bool> = unsafe { msg_send![&*actions[0], handler] };
+        let asked = unsafe { (*handler).call(()) }.as_bool();
+        check(asked, "invoking a custom action is taken");
+        access.apply_requests(&mut ui);
+        ui.frame(W, H, DT);
+        check(ui.read::<Said>().0.iter().any(|said| said == "close"), "the custom action ran its handler");
 
         // Re-entrancy: asked from inside the adapter's own request.
         let view2 = new_view();

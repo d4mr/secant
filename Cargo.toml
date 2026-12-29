@@ -26,7 +26,7 @@ default = ["gpu"]
 gpu = ["dep:wgpu", "dep:bytemuck", "dep:pollster", "dep:swash", "dep:objc2", "dep:block2", "dep:objc2-metal", "dep:objc2-quartz-core", "dep:objc2-io-surface"]
 # VoiceOver for a surface in any NSView (`a11y::macos`), for hosts: the shell
 # and embedders share it. Does nothing off macOS.
-macos-embed = ["dep:accesskit_macos"]
+macos-embed = ["dep:accesskit_macos", "dep:objc2", "dep:block2", "dep:objc2-foundation", "dep:objc2-app-kit"]
 # Run in a browser, compiled to WebAssembly.
 web = ["dep:web-time"]
 # For development, never in a release: an overlay that shows the element
@@ -76,6 +76,10 @@ objc2-core-text = { version = "0.3", default-features = false, features = ["CTFo
 # The accessibility tree to VoiceOver. It is built on an older objc2; the
 # two meet only through raw view pointers.
 accesskit_macos = { version = "0.26", optional = true }
+# What the adapter does not carry: a node's own actions as VoiceOver
+# custom actions (`a11y::macos`).
+objc2-foundation = { version = "0.3", optional = true, default-features = false, features = ["std", "NSArray", "NSObject", "NSString"] }
+objc2-app-kit = { version = "0.3", optional = true, default-features = false, features = ["std", "NSAccessibilityCustomAction", "block2"] }
 
 # A browser has no `std::time::Instant` (it panics): this one reads
 # `performance.now()`. With the `web` feature.
