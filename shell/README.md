@@ -35,6 +35,14 @@ cargo run -p secant-shell --example depth -- --window glass   # the system glass
 
 - **Windows**: a transparent title bar with the traffic lights where the app says,
   sizes, and any number of windows (`Shell::new().window(..).window(..)`).
+- **Panels**: `Window::panel()` is summoned over the app in front without taking its
+  place, for a launcher, a palette or a picker.
+- **Hidden windows**: `Window::hidden()` is an ordinary window that waits until it is
+  asked for, and that closing only puts away, such as a panel app's settings.
+- **Homes**: `Window::homing()` shows guides while the window is moved, catches where
+  it came from, and goes back on a double click.
+- **Video**: a `Feed` shows frames from a camera or a decoder, handed over from any
+  thread as an `IOSurface` and not copied.
 - **The clock**: a display link that runs while something moves and stops when
   nothing does.
 - **Pacing**: `gpu::Pacing::default()`. `SECANT_PACING` picks another
@@ -47,6 +55,28 @@ cargo run -p secant-shell --example depth -- --window glass   # the system glass
   surface) or `Glass` (`NSGlassEffectView`, with the blur where it is missing).
   `.host_band(secant_kit::host_band)` tells the ink solver what that blur can show.
 - **VoiceOver**, through core's adapter.
+
+## Panels
+
+A `Remote` shows, hides and closes a window from any thread. What calls it, such as a
+global hotkey or a menu bar item, is the app's.
+
+```rust,no_run
+use secant::prelude::*;
+use secant_shell::{Remote, Window};
+
+let remote = Remote::new();
+let palette = Window::new("Palette")
+    .size(640.0, 420.0)
+    .panel()
+    .remote(&remote)
+    .on_show(|host| {
+        host.ui().focus_key("query"); // before its first frame
+    });
+let on_hotkey = move || remote.toggle();
+```
+
+A panel is drawn before it is asked for, and goes when the keyboard goes elsewhere.
 
 ## Scripted runs
 
