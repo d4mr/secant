@@ -116,18 +116,6 @@ fn spans_follow_the_text_as_it_is_typed() {
 }
 
 #[test]
-fn spans_that_would_move_letters_are_reported() {
-    let mut ui = Ui::new(theme(), |cx| {
-        let text = cx.state("text", || "bold".to_string());
-        field(text).label("Note").width(300.0).spans(|_| vec![Span::new(0..4).weight(700.0)])
-    });
-    ui.frame(W, H, DT);
-    ui.frame(W, H, DT);
-    let said: Vec<_> = ui.diagnostics().iter().filter(|d| d.contains(".spans(..)")).collect();
-    assert_eq!(said.len(), 1, "{said:?}");
-}
-
-#[test]
 fn a_secure_field_has_no_spans() {
     let mut ui = Ui::new(theme(), |cx| {
         let text = cx.state("text", || "#secret".to_string());

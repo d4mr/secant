@@ -1,6 +1,7 @@
-//! Styled text in a field: spans drawn over text the editor laid out in one
-//! style. A span can change what is painted and nothing that would move a
-//! glyph, so the caret and the selection stay where the editor has them.
+//! Styled text in a field: spans drawn over the editor's text. A span can
+//! change what is painted and what the text is set in. When its weight,
+//! slant or face moves letters, the field is shaped with them, and its
+//! caret, selection and hits go by the same layout.
 
 use std::ops::Range;
 use std::rc::Rc;
@@ -8,27 +9,40 @@ use std::rc::Rc;
 use parley::layout::PositionedLayoutItem;
 use parley::Layout;
 
-use crate::text::{GlyphRun, ShapedText, Span, range_rects};
+use crate::text::{GlyphRun, ShapedText, Span, TextStyle, TextSystem, range_rects};
 
 pub(crate) type SpansOf = Rc<dyn Fn(&str) -> Vec<Span>>;
 
 /// A field's spans, and the glyphs and boxes they come to.
 pub(crate) struct Styled {
     /// What they were asked with. (Held, so its address names it.)
-    of: SpansOf,
+    pub of: SpansOf,
     plain: Rc<ShapedText>,
     pub spans: Vec<Span>,
-    /// The plain glyphs, cut where the ink changes.
+    /// The glyphs, cut where a span's ink changes, or shaped with the
+    /// spans' faces and weights when one moves letters.
     pub shaped: Rc<ShapedText>,
+    /// The layout `shaped` came from when a span moved letters: the caret,
+    /// the selection and hits go by it.
+    pub layout: Option<Layout<u32>>,
     pub backgrounds: Vec<(u32, [f32; 4])>,
     /// `(span, through and not under, [x, y, width, thickness])`.
     pub lines: Vec<(u32, bool, [f32; 4])>,
 }
 
 impl Styled {
-    /// Bring `slot` up to date. True if a span asks for what a field cannot
-    /// give, the first time it does.
-    pub fn refresh(slot: &mut Option<Styled>, of: &SpansOf, plain: &Rc<ShapedText>, layout: Option<&Layout<u32>>, text: &str) -> bool {
+    /// Bring `slot` up to date. True if its glyphs or layout changed, so the
+    /// field refreshes its caret and selection geometry.
+    pub fn refresh(
+        slot: &mut Option<Styled>,
+        of: &SpansOf,
+        plain: &Rc<ShapedText>,
+        plain_layout: Option<&Layout<u32>>,
+        text: &str,
+        style: TextStyle,
+        max_width: Option<f32>,
+        ts: &mut TextSystem,
+    ) -> bool {
         let same_text = slot.as_ref().is_some_and(|had| Rc::ptr_eq(&had.plain, plain));
         if same_text && slot.as_ref().is_some_and(|had| Rc::ptr_eq(&had.of, of)) {
             return false;
@@ -41,32 +55,36 @@ impl Styled {
             had.of = of.clone();
             return false;
         }
-        let moves = |spans: &[Span]| spans.iter().any(|s| s.weight.is_some() || s.italic || s.font.is_some());
-        let told = slot.as_ref().is_some_and(|had| moves(&had.spans));
-        let tell = moves(&spans) && !told;
-        let ranges: Vec<Range<u32>> = crate::text::shape_spans(text, &spans).iter().map(|s| s.start..s.end).collect();
-        let shaped = match layout {
-            Some(layout) if spans.iter().any(|s| s.ink.is_some()) => {
-                Rc::new(ShapedText { runs: cut_runs(layout, &ranges), ..(**plain).clone() })
+        let shape = crate::text::shape_spans(text, &spans);
+        let ranges: Vec<Range<u32>> = shape.iter().map(|s| s.start..s.end).collect();
+        let moves = spans.iter().any(|s| s.weight.is_some() || s.italic || s.font.is_some());
+        let (shaped, layout) = if moves {
+            let (layout, shaped) = ts.shape_with_layout(text, style, &shape, max_width);
+            (Rc::new(shaped), Some(layout))
+        } else {
+            match plain_layout {
+                Some(layout) if spans.iter().any(|s| s.ink.is_some()) => {
+                    (Rc::new(ShapedText { runs: cut_runs(layout, &ranges), ..(**plain).clone() }), None)
+                }
+                _ => (plain.clone(), None),
             }
-            _ => plain.clone(),
         };
         let (mut backgrounds, mut lines) = (Vec::new(), Vec::new());
         for (i, (span, range)) in spans.iter().zip(&ranges).enumerate() {
             let i = i as u32;
             if span.background.is_some() {
-                range_rects(plain, range.clone(), |rect| backgrounds.push((i, rect)));
+                range_rects(&shaped, range.clone(), |rect| backgrounds.push((i, rect)));
             }
             let bytes = range.start as usize..range.end as usize;
             if span.underline.is_some() {
-                plain.decoration_rects(bytes.clone(), false, |rect| lines.push((i, false, rect)));
+                shaped.decoration_rects(bytes.clone(), false, |rect| lines.push((i, false, rect)));
             }
             if span.strikethrough {
-                plain.decoration_rects(bytes, true, |rect| lines.push((i, true, rect)));
+                shaped.decoration_rects(bytes, true, |rect| lines.push((i, true, rect)));
             }
         }
-        *slot = Some(Styled { of: of.clone(), plain: plain.clone(), spans, shaped, backgrounds, lines });
-        tell
+        *slot = Some(Styled { of: of.clone(), plain: plain.clone(), spans, shaped, layout, backgrounds, lines });
+        true
     }
 }
 

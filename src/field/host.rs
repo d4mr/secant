@@ -100,7 +100,7 @@ impl Ui {
         let (index, area) = self.focused_area()?;
         let text = editor.editor.raw_text();
         let byte = utf16_to_bytes(text, offset, 0).map_or(text.len(), |(at, _)| at);
-        let layout = editor.editor.try_layout()?;
+        let layout = editor.layout()?;
         // After the last character of a line the caret belongs to that line,
         // not to the start of the next: except after a line break.
         let upstream = upstream || (byte == text.len() && !text.ends_with('\n'));
@@ -122,7 +122,7 @@ impl Ui {
             && let Some((index, area)) = self.focused_area()
             && let Some((start, end)) = utf16_to_bytes(editor.editor.raw_text(), location, length)
             && start < end
-            && let Some(layout) = editor.editor.try_layout()
+            && let Some(layout) = editor.layout()
         {
             let selection = parley::Selection::new(
                 parley::Cursor::from_byte_index(layout, start, parley::Affinity::Downstream),
@@ -149,7 +149,7 @@ impl Ui {
         let (index, area) = self.focused_area()?;
         let [x, y] = self.painted[index].local(x, y);
         let (lx, ly) = editor.local(area, x, y);
-        let layout = editor.editor.try_layout()?;
+        let layout = editor.layout()?;
         let text = editor.editor.raw_text();
         let caret = parley::Cursor::from_point(layout, lx, ly);
         let byte = caret.index().min(text.len());
@@ -163,7 +163,7 @@ impl Ui {
         let (index, area) = self.focused_area()?;
         let [x, y] = self.painted[index].local(x, y);
         let (lx, ly) = editor.local(area, x, y);
-        let (cluster, _) = parley::Cluster::from_point_exact(editor.editor.try_layout()?, lx, ly)?;
+        let (cluster, _) = parley::Cluster::from_point_exact(editor.layout()?, lx, ly)?;
         let range = cluster.text_range();
         Some(utf16_range(editor.editor.raw_text(), range.start, range.end))
     }
@@ -174,7 +174,7 @@ impl Ui {
     pub fn focused_field_step_utf16(&self, offset: usize, upstream: bool, right: bool) -> Option<(usize, bool)> {
         let editor = self.focused_document()?;
         let text = editor.editor.raw_text();
-        let layout = editor.editor.try_layout()?;
+        let layout = editor.layout()?;
         let (byte, _) = utf16_to_bytes(text, offset, 0)?;
         let affinity = if upstream { parley::Affinity::Upstream } else { parley::Affinity::Downstream };
         let from = parley::Cursor::from_byte_index(layout, byte, affinity);
@@ -187,7 +187,7 @@ impl Ui {
     pub fn focused_field_line_utf16(&self, offset: usize, upstream: bool) -> Option<(usize, usize)> {
         let editor = self.focused_document()?;
         let text = editor.editor.raw_text();
-        let layout = editor.editor.try_layout()?;
+        let layout = editor.layout()?;
         let (byte, _) = utf16_to_bytes(text, offset, 0)?;
         let mut last = None;
         for line in layout.lines() {
@@ -224,7 +224,7 @@ impl Ui {
         let edges = || {
             let editor = self.focused_document()?;
             let (index, area) = self.focused_area()?;
-            let layout = editor.editor.try_layout()?;
+            let layout = editor.layout()?;
             let (start, end) = utf16_to_bytes(editor.editor.raw_text(), location, length)?;
             let edge = |byte: usize, last: bool| {
                 let affinity = if last { parley::Affinity::Upstream } else { parley::Affinity::Downstream };
@@ -266,7 +266,7 @@ impl Ui {
             let text = editor.editor.raw_text();
             utf16_to_bytes(text, offset, 0).map_or(text.len(), |(at, _)| at)
         };
-        let layout = editor.editor.try_layout()?;
+        let layout = editor.layout()?;
         let geometry = parley::Cursor::from_byte_index(layout, caret, parley::Affinity::Downstream).geometry(layout, 0.0);
         let (x, y) = (geometry.x0 as f32 + 0.5, ((geometry.y0 + geometry.y1) / 2.0) as f32);
         let range = parley::Selection::word_from_point(layout, x, y).text_range();

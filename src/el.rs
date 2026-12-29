@@ -2468,11 +2468,12 @@ impl El {
         self
     }
 
-    /// Field only: paint parts of the text differently: a mention, a tag, a
+    /// Field only: style parts of the text differently: a mention, a tag, a
     /// search operator, a match. `spans` is given the text as shown and
-    /// asked again when it changes. A span's ink, background, underline and
-    /// strikethrough count; weight, italic and font would move the letters
-    /// and do not. A `.secure()` field has no spans.
+    /// asked again when it changes. A span's ink, background, underline,
+    /// strikethrough, weight, italic and font all show; when they move the
+    /// letters, the field is shaped with them and its caret, selection and
+    /// presses follow. A `.secure()` field has no spans.
     ///
     /// ```
     /// # use secant::prelude::*;

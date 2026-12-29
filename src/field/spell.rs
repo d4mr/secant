@@ -133,7 +133,7 @@ impl Ui {
         let content = super::content_rect(painted.rect, self.nodes[index].padding);
         let [px, py] = painted.local(x, y);
         let (lx, ly) = editor.local(content, px, py);
-        let layout = editor.editor.try_layout()?;
+        let layout = editor.layout()?;
         let (cluster, _) = parley::Cluster::from_point_exact(layout, lx, ly)?;
         let range = editor.spelling.at(cluster.text_range().start)?;
         let text = editor.editor.raw_text();

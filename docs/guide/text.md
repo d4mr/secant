@@ -61,7 +61,7 @@ A [`field`](crate::field) edits a `State<String>`. The text is yours to read and
 | `.spans(..)` | color parts of the text as it's typed |
 | `.spell_check(true)` | mark misspelled words in a single line; a multiline field does already |
 
-`.spans(..)` is given the text and answers with the same [`Span`](crate::text::Span)s. A field paints their ink, background and lines. Weight and font would move the letters under the caret, so those stay the field's own. Tag something:
+`.spans(..)` is given the text and answers with the same [`Span`](crate::text::Span)s. A field paints their ink, background and lines, and sets them in their weight, slant and face: the caret, the selection and presses go by the same shaped text. Tag something:
 
 ```rust,live
 use secant::prelude::*;

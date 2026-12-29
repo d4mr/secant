@@ -316,7 +316,7 @@ impl FieldEditor {
     /// Re-shapes only when the text or the wrap
     /// width changed, never for a caret move.
     fn refresh(&mut self, ts: &mut TextSystem, focused: bool) {
-        let width = self.multiline.then_some(self.width.max(1.0));
+        let width = self.wrap_width();
         let key = (self.editor.raw_text().to_string(), width);
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         if self.has_fallback && self.shaped_for.as_ref().is_some_and(|old| old.0 != key.0) {
@@ -341,20 +341,140 @@ impl FieldEditor {
             self.revision += 1;
             ts.shapes += 1;
         }
-        self.selection = self.editor.selection_geometry().into_iter().map(|(b, _)| rect(b)).collect();
-        let collapsed = self.editor.raw_selection().is_collapsed();
-        self.caret = if collapsed { self.editor.cursor_geometry(CARET).map(rect) } else { None };
-        self.measure_composing();
-        self.ime = rect(self.editor.ime_cursor_area());
+        if let Some(of) = self.styled.as_ref().map(|styled| styled.of.clone()) {
+            let style = self.style;
+            spans::Styled::refresh(
+                &mut self.styled,
+                &of,
+                &self.shaped,
+                self.editor.try_layout(),
+                self.editor.raw_text(),
+                style,
+                width,
+                ts,
+            );
+        }
+        self.refresh_geometry();
         self.follow_caret(focused);
+    }
+
+    /// The width a multiline field wraps at; `None` for a single line.
+    fn wrap_width(&self) -> Option<f32> {
+        self.multiline.then_some(self.width.max(1.0))
+    }
+
+    /// The layout the field draws, places its caret and tests hits by: the
+    /// spans' faces and weights when they move letters, else the editor's
+    /// own.
+    pub(crate) fn layout(&self) -> Option<&parley::Layout<u32>> {
+        match self.styled.as_ref().and_then(|styled| styled.layout.as_ref()) {
+            Some(layout) => Some(layout),
+            None => self.editor.try_layout(),
+        }
+    }
+
+    /// The glyphs drawn, cut or shaped by `.spans(..)`.
+    pub(crate) fn display_shaped(&self) -> &Rc<ShapedText> {
+        self.styled.as_ref().map_or(&self.shaped, |styled| &styled.shaped)
+    }
+
+    /// Where the selection, the caret and the composition's candidate area
+    /// are in the layout on screen. Called when the text or spans change.
+    fn refresh_geometry(&mut self) {
+        let (selection, caret, ime) = {
+            let Some(layout) = self.layout() else { return };
+            let current = self.editor.raw_selection().refresh(layout);
+            let mut rects = Vec::new();
+            current.geometry_with(layout, |b, _| rects.push(rect(b)));
+            let caret = current.is_collapsed().then(|| rect(current.focus().geometry(layout, CARET)));
+            (rects, caret, rect(self.ime_cursor_area(layout)))
+        };
+        self.selection = selection;
+        self.caret = caret;
+        self.ime = ime;
+        self.measure_composing();
+    }
+
+    /// The input method's candidate area on `layout`, as Parley measures
+    /// it: the composition, or the selection on the caret's line, with room
+    /// around the caret.
+    fn ime_cursor_area(&self, layout: &parley::Layout<u32>) -> parley::BoundingBox {
+        use parley::{Affinity, BoundingBox, Cursor, Selection};
+        let raw = *self.editor.raw_selection();
+        let (area, focus) = if let Some(range) = self.editor.raw_compose() {
+            let selection = Selection::new(
+                Cursor::from_byte_index(layout, range.start, Affinity::Downstream),
+                Cursor::from_byte_index(layout, range.end, Affinity::Upstream),
+            );
+            let mut area: Option<BoundingBox> = None;
+            selection.geometry_with(layout, |b, _| {
+                let area = area.get_or_insert(b);
+                *area = area.union(b);
+            });
+            (area.unwrap_or_else(|| selection.focus().geometry(layout, 0.0)), selection.focus())
+        } else {
+            let current = raw.refresh(layout);
+            let focus = current.focus().geometry(layout, 0.0);
+            let mut area = focus;
+            current.geometry_with(layout, |b, _| {
+                if b.y0 == focus.y0 {
+                    area = area.union(b);
+                }
+            });
+            (area, current.focus())
+        };
+        let [upstream, downstream] = focus.logical_clusters(layout);
+        let font_size = downstream.or(upstream).map(|cluster| cluster.run().font_size()).unwrap_or(self.style.size);
+        let inflate = 3.0 * 0.6 * font_size as f64;
+        let editor_width = self.wrap_width().map(f64::from).unwrap_or(f64::INFINITY);
+        BoundingBox {
+            x0: (area.x0 - inflate).max(0.0),
+            x1: (area.x1 + inflate).min(editor_width),
+            y0: area.y0,
+            y1: area.y1,
+        }
+    }
+
+    /// The selection a press at `(x, y)` asks for. Shift extends from where
+    /// the selection is anchored; a double click takes a word, a triple a
+    /// hard line in a multiline field and all the text in a single line.
+    fn press_selection(&self, x: f32, y: f32, count: u32, multiline: bool, extend: bool) -> Option<parley::Selection> {
+        use parley::{Affinity, Cursor, Selection};
+        let layout = self.layout()?;
+        Some(match count {
+            1 if extend => self.editor.raw_selection().extend_to_point(layout, x, y),
+            1 => Selection::from_point(layout, x, y),
+            2 => Selection::word_from_point(layout, x, y),
+            _ if multiline => Selection::hard_line_from_point(layout, x, y),
+            _ => Selection::new(
+                Cursor::from_byte_index(layout, 0, Affinity::Downstream),
+                Cursor::from_byte_index(layout, usize::MAX, Affinity::Downstream),
+            ),
+        })
+    }
+
+    /// The selection a drag to `(x, y)` extends to.
+    fn drag_selection(&self, x: f32, y: f32) -> Option<parley::Selection> {
+        let layout = self.layout()?;
+        Some(self.editor.raw_selection().extend_to_point(layout, x, y))
+    }
+
+    /// Move the selection as `f` says against the layout on screen.
+    fn select_with(&mut self, ts: &mut TextSystem, f: impl FnOnce(parley::Selection, &parley::Layout<u32>) -> parley::Selection) {
+        let selection = self.layout().map(|layout| f(*self.editor.raw_selection(), layout));
+        if let Some(selection) = selection {
+            self.driver(ts).set_selection(selection);
+        }
     }
 
     /// Scroll the text so that the end of the selection that moved is in
     /// view, or the line's start while the field isn't focused. Nothing moved:
     /// only keep within the text, wherever a finger has scrolled it.
     fn follow_caret(&mut self, focused: bool) {
-        let Some(layout) = self.editor.try_layout() else { return };
-        let selection = self.editor.raw_selection();
+        if self.layout().is_none() {
+            return;
+        }
+        let selection = *self.editor.raw_selection();
         let now = Followed {
             anchor: selection.anchor().index(),
             focus: selection.focus().index(),
@@ -373,7 +493,10 @@ impl FieldEditor {
         if before != Some(now) && !focused && axis == 0 {
             scroll = if self.reads_rtl() { extent } else { 0.0 };
         } else if before != Some(now) {
-            let caret = rect(end.geometry(layout, CARET));
+            let caret = self
+                .layout()
+                .map(|layout| rect(end.refresh(layout).geometry(layout, CARET)))
+                .unwrap_or([0.0; 4]);
             let (start, size) = if axis == 1 { (caret[1], caret[3]) } else { (caret[0], CARET) };
             if start < scroll {
                 scroll = start;
@@ -391,7 +514,8 @@ impl FieldEditor {
     /// The axis the text scrolls along, how much of it shows, and how long
     /// it is.
     fn span(&self) -> (usize, f32, f32) {
-        if self.multiline { (1, self.height, self.shaped.height) } else { (0, self.width, self.shaped.width + CARET) }
+        let shaped = self.display_shaped();
+        if self.multiline { (1, self.height, shaped.height) } else { (0, self.width, shaped.width + CARET) }
     }
 
     /// How far the text can be scrolled. One line that reads from the right
@@ -406,7 +530,7 @@ impl FieldEditor {
     /// letter says, or the app while there is none.
     fn reads_rtl(&self) -> bool {
         let empty = self.editor.raw_text().is_empty();
-        if empty { self.mirrored } else { self.editor.try_layout().is_some_and(|layout| layout.is_rtl()) }
+        if empty { self.mirrored } else { self.layout().is_some_and(|layout| layout.is_rtl()) }
     }
 
     fn record(&mut self, before: Snap, kind: EditKind) {
@@ -547,12 +671,12 @@ pub(crate) fn paint(
         }
         scene.prims.push(Prim::Text(Text {
             origin,
-            shaped: styled.map_or(&editor.shaped, |styled| &styled.shaped).clone(),
+            shaped: editor.display_shaped().clone(),
             color: ink.premultiplied(),
             clip: Some(area),
             xf,
             inks,
-            fade: faded(editor.shaped.width),
+            fade: faded(editor.display_shaped().width),
         }));
         // Lines go over the glyphs (a strikethrough crosses them).
         for &(i, through, r) in styled.iter().flat_map(|styled| &styled.lines) {
@@ -647,20 +771,24 @@ impl Ui {
     pub(crate) fn dress_fields(&mut self) {
         let mut editors = std::mem::take(&mut self.editors);
         let mut speller = self.speller.take();
-        let mut problems = Vec::new();
         for (path, editor) in &mut editors {
             let Some(field) = self.nodes.get(editor.index).and_then(|node| node.field.as_ref()) else { continue };
-            match &editor.dressing(&field.spans) {
-                Some(of) if !editor.is_secure() => {
-                    let layout = editor.editor.try_layout();
-                    if spans::Styled::refresh(&mut editor.styled, of, &editor.shaped, layout, editor.editor.raw_text()) {
-                        problems.push(format!(
-                            "`{path}`: a field's `.spans(..)` change what is painted: ink, background and lines. \
-                             Weight, italic and font would move the letters and are left out."
-                        ));
-                    }
-                }
-                _ => editor.styled = None,
+            let width = editor.wrap_width();
+            let changed = match &editor.dressing(&field.spans) {
+                Some(of) if !editor.is_secure() => spans::Styled::refresh(
+                    &mut editor.styled,
+                    of,
+                    &editor.shaped,
+                    editor.editor.try_layout(),
+                    editor.editor.raw_text(),
+                    editor.style,
+                    width,
+                    &mut self.text,
+                ),
+                _ => editor.styled.take().is_some(),
+            };
+            if changed {
+                editor.refresh_geometry();
             }
             let options = field.options;
             let check = options.spell_check.unwrap_or(field.multiline) && !options.read_only && !editor.is_secure();
@@ -671,14 +799,14 @@ impl Ui {
                     let typing = matches!(editor.last, Some(EditKind::Typing | EditKind::Deleting));
                     (focused && typing && caret.is_collapsed()).then(|| caret.focus().index()..caret.focus().index())
                 });
-                editor.spelling.refresh(speller, &editor.shaped, editor.editor.raw_text(), focused, hold);
+                let shaped = editor.display_shaped().clone();
+                editor.spelling.refresh(speller, &shaped, editor.editor.raw_text(), focused, hold);
             } else if !editor.spelling.marks.is_empty() {
                 editor.spelling.forget();
             }
         }
         self.editors = editors;
         self.speller = speller;
-        problems.into_iter().for_each(|problem| self.diagnose(problem));
     }
 
     pub(crate) fn advance_caret(&mut self, dt: f32) {
@@ -941,13 +1069,8 @@ impl Ui {
             let (lx, ly) = editor.local(content, x, y);
             let multiline = editor.multiline;
             editor.settle(ts);
-            let mut driver = editor.driver(ts);
-            match count {
-                1 if extend => driver.extend_selection_to_point(lx, ly),
-                1 => driver.move_to_point(lx, ly),
-                2 => driver.select_word_at_point(lx, ly),
-                _ if multiline => driver.select_hard_line_at_point(lx, ly),
-                _ => driver.select_all(),
+            if let Some(selection) = editor.press_selection(lx, ly, count, multiline, extend) {
+                editor.driver(ts).set_selection(selection);
             }
         });
     }
@@ -985,7 +1108,9 @@ impl Ui {
         let content = content_rect(painted.rect, self.nodes[index].padding);
         self.edit_focused(None, |editor, ts, _| {
             let (lx, ly) = editor.local(content, x, y);
-            editor.driver(ts).extend_selection_to_point(lx, ly);
+            if let Some(selection) = editor.drag_selection(lx, ly) {
+                editor.driver(ts).set_selection(selection);
+            }
         });
     }
 
@@ -1049,52 +1174,42 @@ impl Ui {
         let only = |cmd: bool, ctrl: bool, alt: bool| m.cmd == cmd && m.ctrl == ctrl && m.alt == alt;
         let plain = only(false, false, false);
         use EditKind::*;
-        type Edit = fn(&mut PlainEditorDriver<'_, u32>, bool);
-        // A movement or selection: `extend` is whether shift is held.
-        let moving = |ui: &mut Ui, f: Edit| {
-            ui.edit_focused(None, |editor, ts, _| f(&mut editor.driver(ts), shift));
+        type Move = fn(parley::Selection, &parley::Layout<u32>, bool) -> parley::Selection;
+        // A movement or selection: `extend` is whether shift is held, and
+        // the selection moves against the layout on screen.
+        let moving = |ui: &mut Ui, f: Move| {
+            ui.edit_focused(None, |editor, ts, _| editor.select_with(ts, |s, l| f(s, l, shift)));
             Some(Handled::Yes)
+        };
+        let to_start = |s: parley::Selection, l: &parley::Layout<u32>, e: bool| {
+            if e {
+                s.extend(parley::Cursor::from_byte_index(l, 0, parley::Affinity::Downstream))
+            } else {
+                parley::Selection::from_byte_index(l, 0, parley::Affinity::Downstream)
+            }
+        };
+        let to_end = |s: parley::Selection, l: &parley::Layout<u32>, e: bool| {
+            let end = parley::Cursor::from_byte_index(l, usize::MAX, parley::Affinity::Downstream);
+            if e { s.extend(end) } else { end.into() }
         };
         let key = press.key.folded();
         match key {
-            Key::Left if plain => moving(self, |d, s| if s { d.select_left() } else { d.move_left() }),
-            Key::Right if plain => moving(self, |d, s| if s { d.select_right() } else { d.move_right() }),
-            Key::Left if only(false, false, true) => {
-                moving(self, |d, s| if s { d.select_word_left() } else { d.move_word_left() })
-            }
-            Key::Right if only(false, false, true) => {
-                moving(self, |d, s| if s { d.select_word_right() } else { d.move_word_right() })
-            }
-            Key::Left if only(true, false, false) => {
-                moving(self, |d, s| if s { d.select_to_line_start() } else { d.move_to_line_start() })
-            }
-            Key::Right if only(true, false, false) => {
-                moving(self, |d, s| if s { d.select_to_line_end() } else { d.move_to_line_end() })
-            }
-            Key::Home if plain => {
-                moving(self, |d, s| if s { d.select_to_line_start() } else { d.move_to_line_start() })
-            }
-            Key::End if plain => moving(self, |d, s| if s { d.select_to_line_end() } else { d.move_to_line_end() }),
-            Key::Up | Key::PageUp if !multiline && (plain || only(true, false, false)) => {
-                moving(self, |d, s| if s { d.select_to_text_start() } else { d.move_to_text_start() })
-            }
-            Key::Down | Key::PageDown if !multiline && (plain || only(true, false, false)) => {
-                moving(self, |d, s| if s { d.select_to_text_end() } else { d.move_to_text_end() })
-            }
-            Key::Up if plain => moving(self, |d, s| if s { d.select_up() } else { d.move_up() }),
-            Key::Down if plain => moving(self, |d, s| if s { d.select_down() } else { d.move_down() }),
-            Key::Up | Key::PageUp if only(true, false, false) || plain => {
-                moving(self, |d, s| if s { d.select_to_text_start() } else { d.move_to_text_start() })
-            }
-            Key::Down | Key::PageDown if only(true, false, false) || plain => {
-                moving(self, |d, s| if s { d.select_to_text_end() } else { d.move_to_text_end() })
-            }
-            Key::Up if only(false, false, true) => moving(self, |d, s| {
-                if s { d.select_to_hard_line_start() } else { d.move_to_hard_line_start() }
-            }),
-            Key::Down if only(false, false, true) => moving(self, |d, s| {
-                if s { d.select_to_hard_line_end() } else { d.move_to_hard_line_end() }
-            }),
+            Key::Left if plain => moving(self, |s, l, e| s.previous_visual(l, e)),
+            Key::Right if plain => moving(self, |s, l, e| s.next_visual(l, e)),
+            Key::Left if only(false, false, true) => moving(self, |s, l, e| s.previous_visual_word(l, e)),
+            Key::Right if only(false, false, true) => moving(self, |s, l, e| s.next_visual_word(l, e)),
+            Key::Left if only(true, false, false) => moving(self, |s, l, e| s.line_start(l, e)),
+            Key::Right if only(true, false, false) => moving(self, |s, l, e| s.line_end(l, e)),
+            Key::Home if plain => moving(self, |s, l, e| s.line_start(l, e)),
+            Key::End if plain => moving(self, |s, l, e| s.line_end(l, e)),
+            Key::Up | Key::PageUp if !multiline && (plain || only(true, false, false)) => moving(self, to_start),
+            Key::Down | Key::PageDown if !multiline && (plain || only(true, false, false)) => moving(self, to_end),
+            Key::Up if plain => moving(self, |s, l, e| s.previous_line(l, e)),
+            Key::Down if plain => moving(self, |s, l, e| s.next_line(l, e)),
+            Key::Up | Key::PageUp if only(true, false, false) || plain => moving(self, to_start),
+            Key::Down | Key::PageDown if only(true, false, false) || plain => moving(self, to_end),
+            Key::Up if only(false, false, true) => moving(self, |s, l, e| s.hard_line_start(l, e)),
+            Key::Down if only(false, false, true) => moving(self, |s, l, e| s.hard_line_end(l, e)),
             Key::Backspace if plain || only(false, true, false) => {
                 self.edit_focused(Some(Deleting), |e, ts, _| e.driver(ts).backdelete());
                 Some(Handled::Yes)
@@ -1105,11 +1220,10 @@ impl Ui {
             }
             Key::Backspace if only(true, false, false) => {
                 self.edit_focused(Some(Other), |e, ts, _| {
-                    let mut d = e.driver(ts);
-                    if d.editor.raw_selection().is_collapsed() {
-                        d.select_to_line_start();
+                    if e.editor.raw_selection().is_collapsed() {
+                        e.select_with(ts, |s, l| s.line_start(l, true));
                     }
-                    d.delete_selection();
+                    e.driver(ts).delete_selection();
                 });
                 Some(Handled::Yes)
             }
@@ -1121,21 +1235,19 @@ impl Ui {
                 // To the end of the word, as macOS does; Parley's
                 // `delete_word` goes on to the start of the next one.
                 self.edit_focused(Some(Other), |e, ts, _| {
-                    let mut d = e.driver(ts);
-                    if d.editor.raw_selection().is_collapsed() {
-                        d.select_word_right();
+                    if e.editor.raw_selection().is_collapsed() {
+                        e.select_with(ts, |s, l| s.next_visual_word(l, true));
                     }
-                    d.delete_selection();
+                    e.driver(ts).delete_selection();
                 });
                 Some(Handled::Yes)
             }
             Key::Delete if only(true, false, false) => {
                 self.edit_focused(Some(Other), |e, ts, _| {
-                    let mut d = e.driver(ts);
-                    if d.editor.raw_selection().is_collapsed() {
-                        d.select_to_line_end();
+                    if e.editor.raw_selection().is_collapsed() {
+                        e.select_with(ts, |s, l| s.line_end(l, true));
                     }
-                    d.delete_selection();
+                    e.driver(ts).delete_selection();
                 });
                 Some(Handled::Yes)
             }
@@ -1159,14 +1271,14 @@ impl Ui {
             }
             // The emacs keys every macOS text view understands.
             Key::Char(c) if only(false, true, false) => match c {
-                'a' => moving(self, |d, s| if s { d.select_to_line_start() } else { d.move_to_line_start() }),
-                'e' => moving(self, |d, s| if s { d.select_to_line_end() } else { d.move_to_line_end() }),
-                'b' => moving(self, |d, s| if s { d.select_left() } else { d.move_left() }),
-                'f' => moving(self, |d, s| if s { d.select_right() } else { d.move_right() }),
-                'p' if multiline => moving(self, |d, s| if s { d.select_up() } else { d.move_up() }),
-                'n' if multiline => moving(self, |d, s| if s { d.select_down() } else { d.move_down() }),
-                'p' => moving(self, |d, s| if s { d.select_to_text_start() } else { d.move_to_text_start() }),
-                'n' => moving(self, |d, s| if s { d.select_to_text_end() } else { d.move_to_text_end() }),
+                'a' => moving(self, |s, l, e| s.line_start(l, e)),
+                'e' => moving(self, |s, l, e| s.line_end(l, e)),
+                'b' => moving(self, |s, l, e| s.previous_visual(l, e)),
+                'f' => moving(self, |s, l, e| s.next_visual(l, e)),
+                'p' if multiline => moving(self, |s, l, e| s.previous_line(l, e)),
+                'n' if multiline => moving(self, |s, l, e| s.next_line(l, e)),
+                'p' => moving(self, to_start),
+                'n' => moving(self, to_end),
                 'd' => {
                     self.edit_focused(Some(Deleting), |e, ts, _| e.driver(ts).delete());
                     Some(Handled::Yes)
@@ -1178,16 +1290,15 @@ impl Ui {
                 'k' => {
                     self.edit_focused(Some(Other), |e, ts, extra| {
                         let keep = !e.is_secure() && !e.read_only;
-                        let mut d = e.driver(ts);
-                        if d.editor.raw_selection().is_collapsed() {
-                            d.select_to_line_end();
+                        if e.editor.raw_selection().is_collapsed() {
+                            e.select_with(ts, |s, l| s.line_end(l, true));
                         }
-                        if let Some(killed) = d.editor.selected_text()
+                        if let Some(killed) = e.editor.selected_text()
                             && keep
                         {
                             *extra.yank = killed.to_string();
                         }
-                        d.delete_selection();
+                        e.driver(ts).delete_selection();
                     });
                     Some(Handled::Yes)
                 }
@@ -1276,18 +1387,19 @@ impl FieldEditor {
 
     /// The text as shown, in runs, relative to its own top-left.
     pub(crate) fn a11y_runs(&self) -> Rc<[TextRun]> {
+        let shaped = self.display_shaped().clone();
         let mut kept = self.runs.borrow_mut();
         if let Some((of, runs)) = &*kept
-            && Rc::ptr_eq(of, &self.shaped)
+            && Rc::ptr_eq(of, &shaped)
         {
             return runs.clone();
         }
         let text = self.editor.raw_text();
-        let runs: Rc<[TextRun]> = match self.editor.try_layout() {
+        let runs: Rc<[TextRun]> = match self.layout() {
             Some(layout) => text_runs(layout, text).into(),
             None => plain_runs(text).into(),
         };
-        *kept = Some((self.shaped.clone(), runs.clone()));
+        *kept = Some((shaped, runs.clone()));
         runs
     }
 

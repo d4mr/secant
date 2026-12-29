@@ -89,13 +89,13 @@ impl FieldEditor {
 
     /// Where the lines under the composition go.
     pub(super) fn measure_composing(&mut self) {
-        self.composing.clear();
         let composed = self.editor.raw_compose().clone();
         if composed.is_none() {
             self.parts.clear();
         }
+        let mut lines = Vec::new();
         if let Some(composed) = composed
-            && let Some(layout) = self.editor.try_layout()
+            && let Some(layout) = self.layout()
         {
             // What no part covers is marked.
             let mut pieces: Vec<(Range<usize>, ComposeStyle)> = Vec::new();
@@ -117,9 +117,10 @@ impl FieldEditor {
                     parley::Cursor::from_byte_index(layout, composed.start + piece.start, parley::Affinity::Downstream),
                     parley::Cursor::from_byte_index(layout, composed.start + piece.end, parley::Affinity::Upstream),
                 );
-                selection.geometry_with(layout, |b, _| self.composing.push((rect(b), style)));
+                selection.geometry_with(layout, |b, _| lines.push((rect(b), style)));
             }
         }
+        self.composing = lines;
     }
 }
 
@@ -166,7 +167,7 @@ impl Ui {
         self.edit_focused(None, |editor, ts, _| {
             if start == end
                 && upstream
-                && let Some(layout) = editor.editor.try_layout()
+                && let Some(layout) = editor.layout()
             {
                 let caret = parley::Cursor::from_byte_index(layout, start, parley::Affinity::Upstream);
                 editor.driver(ts).set_selection(parley::Selection::new(caret, caret));

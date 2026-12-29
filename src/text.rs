@@ -811,6 +811,38 @@ impl TextSystem {
         max_width: Option<f32>,
         align_width: Option<f32>,
     ) -> ShapedText {
+        let layout = self.shape_parley_layout(text, style, spans, max_width, align_width);
+        shaped_from_layout(&layout, text)
+    }
+
+    /// Lay `text` out with its spans' faces and weights, and keep the layout
+    /// as well as its glyphs: a field's caret, selection and hit tests use
+    /// the same advances as the glyphs it draws.
+    pub(crate) fn shape_with_layout(
+        &mut self,
+        text: &str,
+        style: TextStyle,
+        spans: &Rc<[ShapeSpan]>,
+        max_width: Option<f32>,
+    ) -> (Layout<u32>, ShapedText) {
+        let style = style.sane();
+        self.shapes += 1;
+        let layout = self.shape_parley_layout(text, style, spans, max_width, None);
+        let shaped = shaped_from_layout(&layout, text);
+        (layout, shaped)
+    }
+
+    /// The Parley layout of `text`, retried once with fallback families and
+    /// with room for a tall script's lines, as [`shape_parley`](Self::shape_parley)
+    /// does.
+    fn shape_parley_layout(
+        &mut self,
+        text: &str,
+        style: TextStyle,
+        spans: &[ShapeSpan],
+        max_width: Option<f32>,
+        align_width: Option<f32>,
+    ) -> Layout<u32> {
         let layout = self.layout_parley(text, style, spans, max_width, align_width, &[]);
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         {
@@ -821,17 +853,15 @@ impl TextSystem {
                 // line. Leave every other cluster and all span styles intact.
                 let retry = self.layout_parley(text, style, spans, max_width, align_width, &missing);
                 if let Some(line_height) = tall(&retry, style) {
-                    let retry = self.layout_parley(text, TextStyle { line_height, ..style }, spans, max_width, align_width, &missing);
-                    return shaped_from_layout(&retry, text);
+                    return self.layout_parley(text, TextStyle { line_height, ..style }, spans, max_width, align_width, &missing);
                 }
-                return shaped_from_layout(&retry, text);
+                return retry;
             }
         }
         if let Some(line_height) = tall(&layout, style) {
-            let layout = self.layout_parley(text, TextStyle { line_height, ..style }, spans, max_width, align_width, &[]);
-            return shaped_from_layout(&layout, text);
+            return self.layout_parley(text, TextStyle { line_height, ..style }, spans, max_width, align_width, &[]);
         }
-        shaped_from_layout(&layout, text)
+        layout
     }
 
     fn layout_parley(
