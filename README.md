@@ -125,7 +125,6 @@ examples run on the page.
 - Only macOS and iOS (Metal) have a host and an accessibility adapter. The core
   also compiles to WebAssembly. Windows and Linux have not been run.
 - A field sets all its text in one font and weight.
-- Gestures answer fingers, not yet a mouse or trackpad.
 - On macOS, VoiceOver hears a heading without its level and does not list an
   element's own actions.
 - Colors blend in gamma-encoded sRGB, as in browsers, not in linear light.

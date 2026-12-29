@@ -1259,6 +1259,7 @@ impl Ui {
                 self.drag_to(x, y);
                 // A drag's moves leave the pointer to the host too.
                 if self.drag_moved(x, y) {
+                    self.pointer_gesture_cancel();
                     return Handled::No;
                 }
                 if self.hold.as_ref().is_some_and(|hold| {
@@ -1267,6 +1268,7 @@ impl Ui {
                     self.step_hold();
                 }
                 self.pointer_moved(x, y);
+                self.pointer_gesture_move(x, y);
                 if self.captured.is_some() { Handled::Yes } else { self.over_ui(x, y) }
             }
             Input::PointerButton { x, y, button, down, clicks, modifiers } => {
@@ -1782,6 +1784,13 @@ impl Ui {
                 self.bar_hover(x, y);
                 self.update_hover();
                 return Handled::Yes;
+            }
+        }
+        if button == Button::Primary && !self.touches.by_finger && !modifiers.ctrl {
+            if down {
+                self.pointer_gesture_down(x, y);
+            } else {
+                self.pointer_gesture_up(x, y, true);
             }
         }
         self.hold = None;

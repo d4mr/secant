@@ -145,4 +145,4 @@ Send every finger as [`Input::Touch`](crate::Input::Touch), with the time the ha
 
 A host with views of its own under the drawing asks three things. Before a finger lands, [`ui.takes_touch_at(x, y)`](crate::Ui::takes_touch_at) says whether it is Secant's, and [`ui.shares_touch_at(x, y)`](crate::Ui::shares_touch_at) whether a gesture around the hole might still want it: then both get it. After each input, [`ui.touch_claim()`](crate::Ui::touch_claim) says whether something has the fingers for good, and then the host cancels them for its own view. [`ui.gesture_edges()`](crate::Ui::gesture_edges) are the sides of the screen that a gesture starts from, for a system that has gestures there too.
 
-A trackpad and a mouse keep their own input, and gestures don't answer them.
+A trackpad and a mouse answer gestures too: the primary button is one finger, so a press, drag and release pan, drag, hold for a long press and double tap as one does. Presses, drag sources and the wheel keep to the pointer, and a pinch still needs two fingers on glass.

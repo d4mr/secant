@@ -65,6 +65,9 @@ pub(crate) struct Touches {
     lit: Option<(String, Option<f32>)>,
     /// The last tap, for the click count.
     last_tap: Option<(f64, (f32, f32), u8)>,
+    /// The last tap a pointer made on an element with a double tap, and
+    /// where, for the next one to know it is the second.
+    pointer_tap: Option<(f64, (f32, f32), String)>,
     /// The pointer input being handled stands for a finger: it hovers
     /// nothing and grabs no scrollbar.
     pub(crate) by_finger: bool,
@@ -120,6 +123,8 @@ struct Session {
     caught: Vec<(String, Axis, f32)>,
     /// Where the host expects the finger next.
     predicted: Option<(f32, f32)>,
+    /// The primary pointer button stands for it, not a finger on glass.
+    pointer: bool,
 }
 
 struct Tap {
@@ -294,7 +299,7 @@ impl Ui {
             // Not a frame yet: there is nothing to touch.
             return Handled::No;
         }
-        let holds = |s: &Session| s.fingers.iter().any(|f| f.id == touch.id);
+        let holds = |s: &Session| !s.pointer && s.fingers.iter().any(|f| f.id == touch.id);
         let found = self.touches.sessions.iter().position(holds);
         if touch.phase == TouchPhase::Began {
             if let Some(at) = found {
@@ -302,7 +307,7 @@ impl Ui {
                 let session = self.touches.sessions.remove(at);
                 self.touch_over(session, false);
             }
-            return self.touch_began(touch);
+            return self.touch_began(touch, false);
         }
         let Some(at) = found else { return Handled::No };
         let mut session = self.touches.sessions.remove(at);
@@ -349,8 +354,8 @@ impl Ui {
     /// that rests can be taken between two inputs, by the frame a long press
     /// is due in, so ask after frames too.
     pub fn touch_claim(&self) -> TouchClaim {
-        let open = |s: &Session| s.tap.is_some() || s.caught.iter().any(|(.., speed)| *speed != 0.0) || s.candidates.iter().any(|c| c.stage == Stage::Possible);
-        if self.touches.sessions.iter().any(Session::won) {
+        let open = |s: &Session| !s.pointer && (s.tap.is_some() || s.caught.iter().any(|(.., speed)| *speed != 0.0) || s.candidates.iter().any(|c| c.stage == Stage::Possible));
+        if self.touches.sessions.iter().any(|s| !s.pointer && s.won()) {
             TouchClaim::Taken
         } else if self.touches.sessions.iter().any(open) {
             TouchClaim::Undecided
@@ -364,7 +369,11 @@ impl Ui {
     /// view left the window, another view's gesture won).
     pub fn cancel_touches(&mut self) {
         for session in std::mem::take(&mut self.touches.sessions) {
-            self.touch_over(session, false);
+            if session.pointer {
+                self.touches.sessions.push(session);
+            } else {
+                self.touch_over(session, false);
+            }
         }
     }
 
@@ -455,7 +464,7 @@ impl Ui {
         out
     }
 
-    fn touch_began(&mut self, touch: Touch) -> Handled {
+    fn touch_began(&mut self, touch: Touch, pointer: bool) -> Handled {
         let at = (touch.x, touch.y);
         if !self.takes_touch_at(at.0, at.1) {
             return Handled::No;
@@ -479,6 +488,9 @@ impl Ui {
         }
         // One more finger on what fingers already hold, or could pinch.
         let joins = self.touches.sessions.iter().position(|s| {
+            if s.pointer {
+                return false;
+            }
             let shares = |c: &Candidate| within(self, &c.path) && (c.stage == Stage::Won && c.pans().is_some() || c.stage != Stage::Lost && c.pinches());
             s.candidates.iter().any(shares) || s.route.as_ref().is_some_and(|r| r.areas.iter().any(|path| within(self, path)))
         });
@@ -511,6 +523,7 @@ impl Ui {
             tap: None,
             caught: Vec::new(),
             predicted: touch.predicted,
+            pointer,
         };
         session.tracker.add(touch.time, at.0, at.1);
         for (i, g) in self.edge_gestures(at) {
@@ -524,6 +537,11 @@ impl Ui {
                 if !matches!(gesture.kind, Kind::Edge(..)) {
                     add(Claim::Gesture(g, gesture.clone()));
                 }
+            }
+            if pointer {
+                // Presses, drags and scrollbars keep to the pointer; a
+                // pointer's gestures share only the gesture rules.
+                continue;
             }
             if let Some((delay, handler)) = &node.pointer.hold {
                 add(Claim::Hold(*delay, handler.clone(), node.pointer.pull_down));
@@ -547,14 +565,14 @@ impl Ui {
         }
 
         // A tap on the host's content is the host's.
-        let shared = self.shares_touch_at(at.0, at.1);
+        let shared = !pointer && self.shares_touch_at(at.0, at.1);
         let swallowed = self.catch(&mut session);
         let scrolls = session.candidates.iter().any(|c| match c.claim {
             Claim::Scroll(_) => self.scrolls.get(&c.path).is_some_and(|s| s.max() > 0.0),
             Claim::Own(_) => true,
             _ => false,
         });
-        if !swallowed && !shared {
+        if !pointer && !swallowed && !shared {
             let aim = self.aim(at);
             let lit = self.hit(aim.0, aim.1, |node, _| node.on_press.is_some() || node.on_press_down.is_some()).map(|i| self.nodes[i].path.clone());
             if let (Some(path), false) = (&lit, scrolls) {
@@ -565,11 +583,75 @@ impl Ui {
         // A control that follows the finger has it at once when nothing
         // around it could want it.
         let follows = session.candidates.iter().position(|c| matches!(c.claim, Claim::Follow));
-        if let Some(i) = follows.filter(|_| !swallowed && !scrolls && session.candidates.iter().all(|c| c.pans().is_none())) {
+        if !pointer
+            && let Some(i) = follows.filter(|_| !swallowed && !scrolls && session.candidates.iter().all(|c| c.pans().is_none()))
+        {
             self.win(&mut session, i, at);
         }
         self.touches.sessions.push(session);
         Handled::Yes
+    }
+
+    /// The primary pointer button as one finger. Pan, drag and long press
+    /// answer a mouse or trackpad through the same arbitration as a finger;
+    /// its presses and drags keep their own path.
+    pub(crate) fn pointer_gesture_down(&mut self, x: f32, y: f32) {
+        if self.painted.len() != self.nodes.len() {
+            return;
+        }
+        if let Some(at) = self.touches.sessions.iter().position(|s| s.pointer) {
+            let old = self.touches.sessions.remove(at);
+            self.touch_over(old, false);
+        }
+        let touch = Touch::new(0, TouchPhase::Began, x, y, self.time);
+        let _ = self.touch_began(touch, true);
+    }
+
+    pub(crate) fn pointer_gesture_move(&mut self, x: f32, y: f32) {
+        if !(x.is_finite() && y.is_finite()) {
+            return;
+        }
+        let Some(at) = self.touches.sessions.iter().position(|s| s.pointer) else { return };
+        let mut session = self.touches.sessions.remove(at);
+        let time = self.time.max(session.now);
+        let finger = &mut session.fingers[0];
+        let (dx, dy) = sub((x, y), finger.at);
+        finger.at = (x, y);
+        session.now = time;
+        session.center = (x, y);
+        session.tracker.add(time, x, y);
+        session.predicted = None;
+        if (dx, dy) != (0.0, 0.0) {
+            session.moved = time;
+            self.touch_moved(&mut session);
+        }
+        self.touches.sessions.push(session);
+    }
+
+    pub(crate) fn pointer_gesture_up(&mut self, x: f32, y: f32, lifted: bool) {
+        let Some(at) = self.touches.sessions.iter().position(|s| s.pointer) else { return };
+        let mut session = self.touches.sessions.remove(at);
+        let time = self.time.max(session.now);
+        session.now = time;
+        if lifted && !session.won() {
+            let finger = &mut session.fingers[0];
+            let (dx, dy) = sub((x, y), finger.at);
+            finger.at = (x, y);
+            session.center = (x, y);
+            session.tracker.add(time, x, y);
+            if (dx, dy) != (0.0, 0.0) {
+                session.moved = time;
+                self.touch_moved(&mut session);
+            }
+        }
+        self.touch_over(session, lifted);
+    }
+
+    pub(crate) fn pointer_gesture_cancel(&mut self) {
+        if let Some(at) = self.touches.sessions.iter().position(|s| s.pointer) {
+            let session = self.touches.sessions.remove(at);
+            self.touch_over(session, false);
+        }
     }
 
     /// Where a finger that came down at `at` presses. A control smaller than
@@ -787,6 +869,9 @@ impl Ui {
     /// The finger is candidate `i`'s, from `from` on.
     fn win(&mut self, session: &mut Session, i: usize, from: (f32, f32)) {
         self.run_handlers();
+        if session.pointer {
+            self.cancel_press();
+        }
         session.candidates[i].heard = from;
         let claim = session.candidates[i].claim.clone();
         if let Claim::Gesture(_, gesture) = &claim
@@ -1143,11 +1228,46 @@ impl Ui {
             }
         }
         self.store.lives.lead = 0.0;
-        if tapped {
+        if session.pointer {
+            if lifted && !session.won() {
+                self.pointer_tapped(&session);
+            }
+        } else if tapped {
             self.tapped(&session);
         } else {
             self.unlight(None);
         }
+    }
+
+    /// A pointer lifted without moving: two in quick succession on an element
+    /// with a double tap are one.
+    fn pointer_tapped(&mut self, session: &Session) {
+        let double = session.candidates.iter().find_map(|c| match &c.claim {
+            Claim::Gesture(_, Gesture { kind: Kind::DoubleTap(handler), .. }) => Some((c.path.clone(), handler.clone())),
+            _ => None,
+        });
+        let Some((path, handler)) = double else { return };
+        if length(sub(session.center, session.start)) > crate::gesture::SLOP {
+            return;
+        }
+        let at = session.start;
+        let clicks = match &self.touches.pointer_tap {
+            Some((ended, place, previous))
+                if *previous == path && session.began - ended <= crate::gesture::DOUBLE_TAP && length(sub(at, *place)) < 30.0 =>
+            {
+                2
+            }
+            _ => 1,
+        };
+        if clicks < 2 {
+            self.touches.pointer_tap = Some((session.now, at, path));
+            return;
+        }
+        self.touches.pointer_tap = None;
+        self.run_handlers();
+        let event = Pointer { clicks: 2, ..Pointer::at(at.0, at.1) };
+        let event = self.index_of(&path).map_or(event, |index| self.pointer_at(index, event));
+        handler(&mut Act { store: &mut self.store }, event);
     }
 
     fn end_route(&mut self, session: &mut Session, phase: GesturePhase, velocity: (f32, f32), lead: f32) -> Vec<String> {
@@ -1304,7 +1424,7 @@ impl Ui {
         let clock = self.time;
         if let Some(waiting) = &mut self.touches.waiting {
             let since = clock - *waiting.framed.get_or_insert(clock);
-            let second = self.touches.sessions.iter().any(|s| s.tap.is_some() && s.candidates.iter().any(|c| c.path == waiting.path));
+            let second = self.touches.sessions.iter().any(|s| !s.pointer && s.tap.is_some() && s.candidates.iter().any(|c| c.path == waiting.path));
             if since >= crate::gesture::DOUBLE_TAP && !second {
                 self.flush_tap();
             }
