@@ -686,7 +686,8 @@ pub fn field(value: State<String>) -> El {
 }
 
 impl El {
-    /// Identity among siblings. `each` sets this for you.
+    /// Identity among siblings. `each` sets this for you. The element a
+    /// window's view returns has none: it is called `root`, whatever its key.
     pub fn key(mut self, key: impl Into<Id>) -> Self {
         self.key = Some(key.into());
         self
@@ -1506,6 +1507,11 @@ impl El {
     /// click zooms it. Only declared areas move a window: a press anywhere
     /// else, handled or not, never does. Hosts ask
     /// [`Ui::window_drag_at`](crate::Ui::window_drag_at).
+    ///
+    /// On a single-line [`field`](crate::field()) the bare area is what lies
+    /// past its text, and only while it has the focus: for a launcher or a
+    /// palette whose field is all there is to hold it by. Its text still
+    /// takes the caret and selects, and a press focuses it as ever.
     pub fn window_drag(mut self) -> Self {
         self.window_drag = true;
         self

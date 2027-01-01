@@ -5,6 +5,8 @@ use std::rc::Rc;
 
 use secant::{Handled, KeyPress, Ui};
 
+use crate::remote::Remote;
+
 /// What shows through where the app paints nothing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Translucency {
@@ -145,6 +147,8 @@ pub enum AppearanceMode {
 
 pub(crate) type KeyHook = Rc<dyn Fn(&mut Host, KeyPress) -> Handled>;
 pub(crate) type Setup = Box<dyn FnOnce(&mut Ui)>;
+pub(crate) type ShowHook = Rc<dyn Fn(&mut Host)>;
+pub(crate) type MovedHook = Rc<dyn Fn(&mut Host, (f64, f64))>;
 pub(crate) type BenchMotion = Rc<dyn Fn(&mut Ui, f32)>;
 
 /// A window to open.
@@ -174,10 +178,25 @@ pub struct Window {
     pub(crate) position: Option<(f64, f64)>,
     pub(crate) setup: Option<Setup>,
     pub(crate) on_key: Option<KeyHook>,
+    pub(crate) panel: bool,
+    pub(crate) hidden: bool,
+    pub(crate) remote: Option<Remote>,
+    #[cfg(target_vendor = "apple")]
+    pub(crate) feeds: Vec<crate::Feed>,
+    pub(crate) on_show: Option<ShowHook>,
+    pub(crate) on_hide: Option<ShowHook>,
+    pub(crate) homing: bool,
+    pub(crate) away: (f64, f64),
+    pub(crate) on_moved: Option<MovedHook>,
     pub(crate) bench_motion: Option<BenchMotion>,
 }
 
 impl Window {
+    /// Whether it comes and goes, rather than being there from the start.
+    pub(crate) fn summoned(&self) -> bool {
+        self.panel || self.hidden
+    }
+
     pub fn new(title: impl Into<String>) -> Window {
         Window {
             title: title.into(),
@@ -193,6 +212,16 @@ impl Window {
             position: None,
             setup: None,
             on_key: None,
+            panel: false,
+            hidden: false,
+            remote: None,
+            #[cfg(target_vendor = "apple")]
+            feeds: Vec::new(),
+            on_show: None,
+            on_hide: None,
+            homing: false,
+            away: (0.0, 0.0),
+            on_moved: None,
             bench_motion: None,
         }
     }
@@ -283,6 +312,115 @@ impl Window {
         self
     }
 
+    /// A panel to summon over whatever is in front: a launcher, a command
+    /// palette, a picker.
+    ///
+    /// * It opens out of sight, drawn and ready, and comes up when asked:
+    ///   [`Remote::show`], or [`Host::show`] from a hook.
+    /// * It takes the keyboard without making its app the active one, so the
+    ///   app in front stays in front and has the keyboard back when the
+    ///   panel goes.
+    /// * It floats over other windows, on whichever space and screen the
+    ///   person is, full screen included, and has no title bar.
+    /// * It goes when the keyboard goes elsewhere: a click outside it.
+    ///
+    /// An app with nothing but panels has no Dock icon and no menu bar.
+    /// Off macOS, and headless, it is an ordinary window.
+    pub fn panel(mut self) -> Self {
+        self.panel = true;
+        self.resizable = false;
+        self.titlebar = Titlebar::Transparent;
+        self
+    }
+
+    /// An ordinary window that is not there until it is asked for: the
+    /// settings of an app that is otherwise a [`panel`](Window::panel) or a
+    /// menu bar item.
+    ///
+    /// * [`Remote::show`], or [`Host::show`] from a hook, opens it, in front
+    ///   and with its app the active one. Asked for again, it comes to the
+    ///   front.
+    /// * Closing it, by its button or by cmd-W, only puts it away. Its state
+    ///   is kept, and so is where it was left.
+    /// * The app has a Dock icon and a menu bar while one is open, so it is
+    ///   found again with cmd-Tab like any window. When the last one goes,
+    ///   both go with it, and the app that was in front before is again.
+    ///   Cmd-Q puts them away too: the panel is not what it is meant for.
+    ///
+    /// The shell's run does not wait for one that is away. Headless, it is
+    /// an ordinary window.
+    pub fn hidden(mut self) -> Self {
+        self.hidden = true;
+        self
+    }
+
+    /// Show, hide and close this window from outside its hooks with `remote`.
+    pub fn remote(mut self, remote: &Remote) -> Self {
+        self.remote = Some(remote.clone());
+        self
+    }
+
+    /// Take the frames of `feed`, for its picture in this window's view: a
+    /// camera, a video. A window can have several.
+    #[cfg(target_vendor = "apple")]
+    pub fn feed(mut self, feed: &crate::Feed) -> Self {
+        self.feeds.push(feed.clone());
+        self
+    }
+
+    /// Run each time a [`panel`](Window::panel) or a
+    /// [`hidden`](Window::hidden) window is about to come up, before its
+    /// first frame is drawn: clear the last query, take the focus.
+    pub fn on_show(mut self, hook: impl Fn(&mut Host) + 'static) -> Self {
+        self.on_show = Some(Rc::new(hook));
+        self
+    }
+
+    /// Run each time a [`panel`](Window::panel) or a
+    /// [`hidden`](Window::hidden) window has gone out of sight, for whatever
+    /// reason: asked to, closed, or the keyboard went elsewhere. Put back
+    /// here what was taken only while it was up.
+    pub fn on_hide(mut self, hook: impl Fn(&mut Host) + 'static) -> Self {
+        self.on_hide = Some(Rc::new(hook));
+        self
+    }
+
+    /// Give the window a home: where it opens, [`at`](Window::at) its
+    /// position or a third of the way down the middle of the screen. Moved
+    /// by hand (by what the view declares, `El::window_drag`), it
+    ///
+    /// * shows dashed lines along its home's sides and top, stronger the
+    ///   nearer it is, and none far from it;
+    /// * takes the last few points home by itself, across and down each on
+    ///   its own, with a tap from a trackpad that can give one;
+    /// * goes home on a double click (rather than fill the screen), or on
+    ///   [`Host::go_home`] or [`Remote::go_home`].
+    ///
+    /// A [`panel`](Window::panel) comes up again as far from home as it was
+    /// left, on whichever screen, and always wholly on it. To keep that
+    /// from one run to the next, see [`on_moved`](Window::on_moved).
+    pub fn homing(mut self) -> Self {
+        self.homing = true;
+        self
+    }
+
+    /// Start this far from home, in points right and down: what
+    /// [`on_moved`](Window::on_moved) gave last time.
+    pub fn away(mut self, across: f64, down: f64) -> Self {
+        if across.is_finite() && down.is_finite() {
+            self.away = (across, down);
+        }
+        self
+    }
+
+    /// Run when a [`homing`](Window::homing) window is let go somewhere
+    /// else, or sent home, with how far from home it is now, in points
+    /// right and down.
+    pub fn on_moved(mut self, hook: impl Fn(&mut Host, (f64, f64)) + 'static) -> Self {
+        self.on_moved = Some(Rc::new(hook));
+        self
+    }
+
     /// Keys the UI did not use come here, with a handle to the window.
     pub fn on_key(mut self, hook: impl Fn(&mut Host, KeyPress) -> Handled + 'static) -> Self {
         self.on_key = Some(Rc::new(hook));
@@ -296,6 +434,10 @@ pub(crate) enum Command {
     Appearance(AppearanceMode),
     Material(SystemMaterial),
     Close,
+    /// See [`crate::remote::Ask::Show`].
+    Show(Option<f64>),
+    Hide,
+    GoHome,
 }
 
 /// A window, as hooks and scripts see it: its `Ui`, and requests to the
@@ -341,6 +483,23 @@ impl Host<'_> {
     pub fn close(&mut self) {
         self.commands.push(Command::Close);
     }
+
+    /// Bring a [`panel`](Window::panel) or a [`hidden`](Window::hidden)
+    /// window up, with the keyboard.
+    pub fn show(&mut self) {
+        self.commands.push(Command::Show(None));
+    }
+
+    /// Put a [`panel`](Window::panel) or a [`hidden`](Window::hidden) window
+    /// out of sight. The keyboard goes back to the app in front.
+    pub fn hide(&mut self) {
+        self.commands.push(Command::Hide);
+    }
+
+    /// Put a [`homing`](Window::homing) window back where it came from.
+    pub fn go_home(&mut self) {
+        self.commands.push(Command::GoHome);
+    }
 }
 
 /// A key press: to the UI first, then, if it did not want it, to the
@@ -362,6 +521,39 @@ pub(crate) fn route_key(
     let mut host = Host { ui, index, dark, material, commands: &mut commands };
     let handled = hook(&mut host, press);
     (handled, commands)
+}
+
+/// Run a window's `on_show` hook. Returns what it asked of the window, but
+/// for being shown, which it already is.
+pub(crate) fn run_on_show(ui: &mut Ui, window: &Window, index: usize, dark: bool, material: SystemMaterial) -> Vec<Command> {
+    let mut commands = Vec::new();
+    if let Some(hook) = window.on_show.clone() {
+        hook(&mut Host { ui, index, dark, material, commands: &mut commands });
+    }
+    commands.retain(|command| !matches!(command, Command::Show(_)));
+    commands
+}
+
+/// Run a window's `on_hide` hook. Returns what it asked of the window, but
+/// for being hidden, which it already is.
+pub(crate) fn run_on_hide(ui: &mut Ui, window: &Window, index: usize, dark: bool, material: SystemMaterial) -> Vec<Command> {
+    let mut commands = Vec::new();
+    if let Some(hook) = window.on_hide.clone() {
+        hook(&mut Host { ui, index, dark, material, commands: &mut commands });
+    }
+    commands.retain(|command| !matches!(command, Command::Hide));
+    commands
+}
+
+/// Tell a window's `on_moved` hook. Returns what it asked of the window.
+pub(crate) fn run_on_moved(ui: &mut Ui, window: &Window, index: usize, dark: bool, material: SystemMaterial) -> Vec<Command> {
+    let mut commands = Vec::new();
+    if let Some(hook) = window.on_moved.clone() {
+        hook(&mut Host { ui, index, dark, material, commands: &mut commands }, window.away);
+    }
+    // It has just gone there.
+    commands.retain(|command| !matches!(command, Command::GoHome));
+    commands
 }
 
 /// Set the theme's appearance and the host band to match `dark`.

@@ -594,6 +594,8 @@ pub struct Ui {
     // Built lazily for hosts that query keyed geometry. Indices survive
     // scrolling and animation. Rectangles always come from the latest paint.
     first_by_key: std::cell::OnceCell<HashMap<String, usize>>,
+    /// The key of the element the view returned, which nothing goes by.
+    root_key: Option<String>,
     pub(crate) painted: Vec<Painted>,
     pub(crate) presented: HashMap<String, Presented>,
     /// The paths of the elements the last frame held ([`El::held`]).
@@ -815,6 +817,7 @@ impl Ui {
             theme: Theme::resolve(theme),
             nodes: Vec::new(),
             first_by_key: Default::default(),
+            root_key: None,
             painted: Vec::new(),
             presented: HashMap::new(),
             held_back: Default::default(),
@@ -2165,8 +2168,8 @@ impl Ui {
         // and for a host to take a reader where a handler said.
         self.animating = moving || !self.said.is_empty() || self.store.read_from.is_some();
         self.repaint = false;
-        if rebuilt {
-            // The tree under the pointer may have changed without it moving.
+        if self.scrolled() | rebuilt {
+            // What is under the pointer may have changed without it moving.
             self.update_hover();
         }
         self.times.total = started.elapsed();
@@ -2335,7 +2338,13 @@ impl Ui {
                 },
                 Request::FocusKey(key) => {
                     if !self.focus_key(&key) {
-                        self.diagnose(format!("`act.focus_key(\"{key}\")` found no focusable element keyed `{key}`."));
+                        // The one place a key is given and not there.
+                        let root = if self.root_key.as_deref() == Some(&*key) {
+                            " It is the key of the element the view returns, which is always called `root`: put that element inside another."
+                        } else {
+                            ""
+                        };
+                        self.diagnose(format!("`act.focus_key(\"{key}\")` found no focusable element keyed `{key}`.{root}"));
                     }
                 }
                 Request::Select(name, anchor, focus) => match self.find_target(&name) {
@@ -2484,6 +2493,7 @@ impl Ui {
         if root.scope.is_none() {
             root.scope = Some("".into());
         }
+        self.root_key = root.key.as_ref().map(|key| key.as_str().to_owned());
         let preview = match &self.dnd {
             Some(Dnd { active: true, kind: DragKind::Payload(spec), .. }) => spec.preview.clone().map(|p| (p, false)),
             _ => self.landing.as_ref().map(|l| (l.preview.clone(), true)),
@@ -4134,7 +4144,8 @@ impl Ui {
     /// element declared [`El::window_drag`](crate::El::window_drag) before
     /// reaching anything that takes the pointer (a press, a pointer
     /// handler, a drag or drop, a field, text, a sortable list's item, a
-    /// focusable control).
+    /// focusable control). A focused field that is itself declared takes
+    /// only the presses on its text.
     pub fn window_drag_at(&self, x: f32, y: f32) -> bool {
         let takes = |node: &Node| {
             node.on_press.is_some()
@@ -4146,7 +4157,7 @@ impl Ui {
                 || node.parent.is_some_and(|p| self.nodes[p].pointer.sort.is_some())
         };
         let found = self.hit(x, y, |node, _| node.window_drag || takes(node));
-        found.is_some_and(|index| self.nodes[index].window_drag && !takes(&self.nodes[index]))
+        found.is_some_and(|index| self.nodes[index].window_drag && (self.past_text(index, x, y) || !takes(&self.nodes[index])))
     }
 
     /// Last pointer location in UI points, or None after a pointer leave.
@@ -4183,6 +4194,9 @@ impl Ui {
         let Some((x, y)) = point else { return Cursor::Default };
         let mut at = self.hit(x, y, |_, _| true);
         while let Some(index) = at {
+            if self.nodes[index].window_drag && self.past_text(index, x, y) {
+                return Cursor::Default;
+            }
             if let Some(cursor) = self.nodes[index].cursor {
                 return if native_only && !self.nodes[index].native_cursor { Cursor::Default } else { cursor };
             }

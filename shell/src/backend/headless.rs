@@ -11,7 +11,7 @@ use secant::prelude::*;
 
 use crate::script::{Driver, Outcome, Runner};
 use crate::stage;
-use crate::window::{Command, Host, Translucency, apply_appearance, route_key};
+use crate::window::{Command, Host, Translucency, apply_appearance, route_key, run_on_hide, run_on_show};
 use crate::{Backend, Pane, Shell};
 
 const DT: f32 = 1.0 / 60.0;
@@ -49,8 +49,45 @@ impl Panes {
                 }
                 Command::Material(material) => self.panes[window].material = material,
                 Command::Close => self.closed[window] = true,
+                // Every window is in sight here: only the hook is left.
+                Command::Show(_) => {
+                    let (dark, pane) = (self.dark[window], &mut self.panes[window]);
+                    let asked = run_on_show(&mut pane.ui, &pane.window, window, dark, pane.material);
+                    self.apply(window, asked);
+                }
+                Command::Hide => {
+                    let (dark, pane) = (self.dark[window], &mut self.panes[window]);
+                    let asked = run_on_hide(&mut pane.ui, &pane.window, window, dark, pane.material);
+                    self.apply(window, asked);
+                }
+                // Nor is any of them anywhere.
+                Command::GoHome => {}
             }
         }
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+impl Panes {
+    /// Hand the frames that came for each window to the renderer.
+    fn take_feeds(&mut self) -> Result<(), String> {
+        for i in 0..self.panes.len() {
+            for feed in self.panes[i].window.feeds.clone() {
+                let gpu = self.gpu()?;
+                let news = feed.bind(|texture, frame| match frame {
+                    // SAFETY: the feed holds what keeps the surface alive.
+                    Some(frame) => unsafe { gpu.set_io_surface(texture, frame) },
+                    None => {
+                        gpu.remove_texture(texture);
+                        Ok(*texture)
+                    }
+                });
+                if news == crate::feed::News::Shape {
+                    self.panes[i].ui.waker().wake();
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -146,6 +183,8 @@ impl Backend for HeadlessBackend {
         let mut runner = Runner::new(&script);
         let started = Instant::now();
         loop {
+            #[cfg(target_vendor = "apple")]
+            driver.take_feeds()?;
             for pane in &mut driver.panes {
                 let (w, h) = (pane.window.size.0 as f32, pane.window.size.1 as f32);
                 pane.ui.set_pixel_scale(driver.scale);
@@ -154,7 +193,9 @@ impl Backend for HeadlessBackend {
             if runner.tick(&mut driver)? {
                 break;
             }
-            if driver.closed.iter().all(|c| *c) {
+            // One that comes and goes keeps nothing running by itself.
+            let away = |i: usize| driver.panes[i].window.hidden && driver.closed.contains(&true);
+            if (0..driver.closed.len()).all(|i| driver.closed[i] || away(i)) {
                 break;
             }
             if started.elapsed() > script.timeout {

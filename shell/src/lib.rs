@@ -18,6 +18,14 @@
 //! method (`NSTextInputClient`), cursors, the clipboard, window drags from
 //! bare chrome, light and dark following the system, and translucency.
 //!
+//! A window can also be a [`panel`](Window::panel): out of sight until it is
+//! summoned with a [`Remote`], over the app in front and without taking its
+//! place, as a launcher or a palette needs. An ordinary one can be
+//! [`hidden`](Window::hidden) until it is asked for the same way, as an
+//! app's settings are. One that is
+//! [`homing`](Window::homing) can be moved, shows where it came from while
+//! it is, and holds on there.
+//!
 //! * Embedders (a browser) never depend on this crate, and core does not:
 //!   it is one host built on core's public API, like any other.
 //! * [`Script`] runs a window for agents and tests: frames, input by label,
@@ -34,14 +42,20 @@ mod readme {}
 pub mod args;
 mod backend;
 mod bench;
+#[cfg(target_vendor = "apple")]
+mod feed;
 mod frames;
 #[doc(hidden)]
 pub mod gpu_load;
+mod home;
 mod hud;
+mod remote;
 mod script;
 pub mod stage;
 mod window;
 
+#[cfg(target_vendor = "apple")]
+pub use feed::Feed;
 pub use frames::{FrameReport, ShownSeconds};
 
 /// Why a live run cannot work now: the session's screen is locked, which
@@ -56,6 +70,7 @@ pub fn screen_locked() -> bool {
     #[cfg(not(target_os = "macos"))]
     false
 }
+pub use remote::Remote;
 pub use script::{Captured, Outcome, Script, Step};
 pub use window::{AppearanceMode, Host, SystemMaterial, Titlebar, Translucency, Window};
 

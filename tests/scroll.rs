@@ -1066,3 +1066,47 @@ fn rows_out_of_sight_move_without_frames() {
         ui.frame(W, H, wait);
     }
 }
+
+/// A list that scrolls under a still pointer changes what is hovered, while
+/// it moves and where it comes to rest, though nothing is rebuilt for it.
+#[test]
+fn what_scrolls_under_a_still_pointer_is_hovered() {
+    let over: Rc<Cell<Option<usize>>> = Rc::default();
+    let told = over.clone();
+    let mut ui = Ui::new(theme(), move |_| {
+        column().key("list").fill_width().height(200.0).scroll().children((0..40usize).map(|i| {
+            let told = told.clone();
+            row().key(i).height(40.0).on_hover(move |_, on| {
+                if on {
+                    told.set(Some(i));
+                } else if told.get() == Some(i) {
+                    told.set(None);
+                }
+            })
+        }))
+    });
+    let settle = |ui: &mut Ui| {
+        for _ in 0..600 {
+            ui.frame(W, H, DT);
+        }
+    };
+    settle(&mut ui);
+    ui.input(Input::PointerMove { x: 50.0, y: 100.0 });
+    settle(&mut ui);
+    assert_eq!(over.get(), Some(2));
+    // A wheel's step glides there; a trackpad's is there at once.
+    for (precise, dy, row) in [(false, -3.0, None), (true, -80.0, None), (true, 4000.0, Some(2))] {
+        ui.input(Input::Scroll { x: 50.0, y: 100.0, dx: 0.0, dy, precise, phase: ScrollPhase::Wheel });
+        settle(&mut ui);
+        if let Some(row) = row {
+            assert_eq!(over.get(), Some(row));
+        } else {
+            assert!(over.get() > Some(2), "{:?}", over.get());
+        }
+        // The same row a pointer that moves a hair finds.
+        let still = over.get();
+        ui.input(Input::PointerMove { x: 50.5, y: 100.0 });
+        settle(&mut ui);
+        assert_eq!(over.get(), still);
+    }
+}

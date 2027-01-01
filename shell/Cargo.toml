@@ -56,8 +56,10 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSEvent",
     "NSGraphics",
     "NSGraphicsContext",
+    "NSHapticFeedback",
     "NSMenu",
     "NSMenuItem",
+    "NSPanel",
     "NSPasteboard",
     "NSResponder",
     "NSSpellChecker",
@@ -72,11 +74,12 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSWindow",
     "block2",
     "objc2-core-foundation",
+    "objc2-core-graphics",
     "objc2-quartz-core",
 ] }
-objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "CALayer", "CABase", "CAFrameRateRange", "CAMetalLayer", "CAMetalDisplayLink", "objc2-metal", "objc2-core-foundation", "objc2-core-graphics"] }
+objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "CALayer", "CABase", "CAFrameRateRange", "CAMetalLayer", "CAMetalDisplayLink", "CAAnimation", "CAShapeLayer", "CATransaction", "objc2-metal", "objc2-core-foundation", "objc2-core-graphics"] }
 # The layer's color space (the pacing benchmark tags it sRGB).
-objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGColorSpace"] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGColor", "CGColorSpace", "CGPath", "CGAffineTransform"] }
 # The GPU's load for the frame log: this process's GPU time and how busy
 # the whole GPU is, from the accelerator's registry entries.
 objc2-io-kit = { version = "0.3", default-features = false, features = ["std", "libc"] }
@@ -88,6 +91,10 @@ block2 = "0.6"
 [dev-dependencies]
 secant-kit = { path = "../kit" }
 png = "0.18"
+
+# Real IOSurfaces to hand to a feed (tests/feed.rs).
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+core-foundation = "0.10"
 
 [[test]]
 name = "window"
@@ -119,4 +126,16 @@ harness = false
 
 [[test]]
 name = "pacing_default"
+harness = false
+
+[[test]]
+name = "panel_window"
+harness = false
+
+[[test]]
+name = "homing_window"
+harness = false
+
+[[test]]
+name = "hidden_window"
 harness = false

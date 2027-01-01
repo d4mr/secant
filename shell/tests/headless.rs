@@ -74,3 +74,35 @@ fn views_see_the_scale_the_window_is_drawn_at() {
     let tree = std::fs::read_to_string(&json).unwrap();
     assert!(tree.contains("drawn at 1.5x"), "{tree}");
 }
+
+#[test]
+fn a_panel_runs_its_hooks_each_time_it_comes_and_goes() {
+    let shown = std::rc::Rc::new(std::cell::Cell::new(0));
+    let count = shown.clone();
+    let hidden = std::rc::Rc::new(std::cell::Cell::new(0));
+    let gone = hidden.clone();
+    let window = Window::new("Palette").size(320.0, 200.0).panel().on_show(move |host| {
+        count.set(count.get() + 1);
+        // Asking again from inside is not another time.
+        host.show();
+    });
+    let window = window.on_hide(move |host| {
+        gone.set(gone.get() + 1);
+        host.hide();
+    });
+    let script = Script::new().frames(1).with(|host| host.show()).frames(1).with(|host| host.hide()).with(|host| host.show()).settle();
+    Shell::new().window(window, theme(), counter).script(script).headless().run().expect("the script runs");
+    assert_eq!((shown.get(), hidden.get()), (2, 1));
+}
+
+#[test]
+fn a_hidden_window_keeps_nothing_running() {
+    let gone = std::rc::Rc::new(std::cell::Cell::new(0));
+    let count = gone.clone();
+    let settings = Window::new("Settings").size(320.0, 200.0).hidden().on_hide(move |_| count.set(count.get() + 1));
+    let script = Script::new().frames(1).target(1).with(|host| host.show()).frames(1).with(|host| host.hide()).target(0).with(|host| host.close()).frames(500);
+    let shell = Shell::new().window(Window::new("Palette").size(320.0, 200.0).panel(), theme(), counter).window(settings, theme(), counter);
+    let outcome = shell.script(script).headless().run().expect("it ends with the panel");
+    assert_eq!(gone.get(), 1);
+    assert!(outcome.frames < 100, "{} frames after the last window that counts", outcome.frames);
+}

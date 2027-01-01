@@ -84,8 +84,9 @@ pub enum Step {
     /// A real-time drag from the label by `(dx, dy)` points over `seconds`:
     /// pointer down, a move every script tick (120 a second), pointer up.
     /// In a [`Script::live`] run on AppKit the events are posted to the
-    /// window as the system's own, so they take the real path.
-    Drag { label: String, dx: f32, dy: f32, seconds: f32 },
+    /// window as the system's own, so they take the real path. With `hold`
+    /// it is still down at the end, until [`Step::Release`].
+    Drag { label: String, dx: f32, dy: f32, seconds: f32, hold: bool },
     /// Start recording every frame of the region around a label (its rect
     /// now, grown by `pad` = left, top, right, bottom points) into a
     /// contact sheet `columns` wide, read left to right then down.
@@ -121,7 +122,9 @@ impl std::fmt::Debug for Step {
             Step::Tree(p) => write!(f, "Tree({})", p.display()),
             Step::Move(x, y) => write!(f, "Move({x}, {y})"),
             Step::Leave => f.write_str("Leave"),
-            Step::Drag { label, dx, dy, seconds } => write!(f, "Drag({label:?} by {dx}, {dy} over {seconds} s)"),
+            Step::Drag { label, dx, dy, seconds, hold } => {
+                write!(f, "Drag({label:?} by {dx}, {dy} over {seconds} s{})", if *hold { ", held" } else { "" })
+            }
             Step::Record { label, path, .. } => write!(f, "Record({label:?} -> {})", path.display()),
             Step::StopRecord => f.write_str("StopRecord"),
         }
@@ -274,7 +277,12 @@ impl Script {
     }
     /// See [`Step::Drag`].
     pub fn drag(self, label: impl Into<String>, dx: f32, dy: f32, seconds: f32) -> Self {
-        self.step(Step::Drag { label: label.into(), dx, dy, seconds })
+        self.step(Step::Drag { label: label.into(), dx, dy, seconds, hold: false })
+    }
+    /// A [`Script::drag`] that stays held where it ends, to look at what
+    /// shows only during one. [`Script::release`] lets go.
+    pub fn drag_and_hold(self, label: impl Into<String>, dx: f32, dy: f32, seconds: f32) -> Self {
+        self.step(Step::Drag { label: label.into(), dx, dy, seconds, hold: true })
     }
     /// Run the windows on their own display clocks, as an app does, rather
     /// than one frame per script tick; pointer steps reach the windows' views
@@ -319,7 +327,8 @@ pub struct Outcome {
     /// Frame pacing and input latency of the target window over a
     /// [`Script::live`] run (or with `SECANT_FRAME_LOG` set).
     pub frames_report: Option<crate::FrameReport>,
-    /// Where the system put the target window's traffic lights at the end
+    /// Where the system put the first window's traffic lights (the first that
+    /// has them) at the end
     /// of the run: each button's centre, in window points from the top-left
     /// (empty where there are none, as headless).
     pub traffic_lights: Vec<(f32, f32)>,
@@ -373,6 +382,7 @@ struct Dragging {
     by: (f32, f32),
     seconds: f32,
     started: std::time::Instant,
+    hold: bool,
 }
 
 /// A sheet being recorded.
@@ -397,6 +407,8 @@ pub(crate) struct Runner {
     held: Option<(f32, f32, bool)>,
     flick: Option<(f32, f32, u32, f32)>,
     dragging: Option<Dragging>,
+    /// Where a drag that is done moving is still held.
+    dragged: Option<(f32, f32)>,
     recording: Option<Recording>,
     pub(crate) outcome: Outcome,
 }
@@ -425,6 +437,7 @@ impl Runner {
             held: None,
             flick: None,
             dragging: None,
+            dragged: None,
             recording: None,
             outcome: Outcome::default(),
         }
@@ -460,7 +473,7 @@ impl Runner {
         if let Some(drag) = self.dragging.take() {
             let t = (drag.started.elapsed().as_secs_f32() / drag.seconds.max(0.001)).min(1.0);
             let (x, y) = (drag.from.0 + drag.by.0 * t, drag.from.1 + drag.by.1 * t);
-            let kind = if t >= 1.0 { NativePointer::Up } else { NativePointer::Drag };
+            let kind = if t >= 1.0 && !drag.hold { NativePointer::Up } else { NativePointer::Drag };
             if !driver.native_pointer(self.target, kind, x, y) {
                 let ui = driver.ui(self.target);
                 ui.input(Input::PointerMove { x, y });
@@ -468,8 +481,10 @@ impl Runner {
                     ui.input(Input::PointerUp { x, y });
                 }
             }
-            if kind == NativePointer::Drag {
+            if t < 1.0 {
                 self.dragging = Some(drag);
+            } else if drag.hold {
+                self.dragged = Some((x, y));
             }
             return Ok(false);
         }
@@ -550,15 +565,21 @@ impl Runner {
                     driver.ui(target).input(Input::PointerMove { x, y });
                     driver.ui(target).input(Input::Scroll { x, y, dx: 0.0, dy, precise: false, phase: ScrollPhase::Wheel });
                 }
-                Step::Drag { label, dx, dy, seconds } => {
+                Step::Drag { label, dx, dy, seconds, hold } => {
                     let (x, y) = find(driver.ui(target), &label, target)?;
                     if !driver.native_pointer(target, NativePointer::Down, x, y) {
                         let ui = driver.ui(target);
                         ui.input(Input::PointerMove { x, y });
                         ui.input(Input::PointerDown { x, y });
                     }
-                    self.dragging = Some(Dragging { from: (x, y), by: (dx, dy), seconds, started: std::time::Instant::now() });
+                    self.dragging = Some(Dragging { from: (x, y), by: (dx, dy), seconds, started: std::time::Instant::now(), hold });
                     return Ok(false);
+                }
+                Step::Release if self.dragged.is_some() => {
+                    let (x, y) = self.dragged.take().expect("just seen");
+                    if !driver.native_pointer(target, NativePointer::Up, x, y) {
+                        driver.ui(target).input(Input::PointerUp { x, y });
+                    }
                 }
                 Step::Release => {
                     let Some((x, y, moving)) = self.held.take() else {

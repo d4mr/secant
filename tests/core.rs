@@ -126,6 +126,22 @@ fn duplicate_keys_and_duplicate_states_are_diagnosed() {
 }
 
 #[test]
+fn a_key_on_the_root_is_explained_when_it_is_not_found() {
+    let said = |inside: bool| {
+        let mut ui = Ui::new(theme(), move |_| {
+            let page = column().key("page").size(80.0, 40.0).focusable();
+            if inside { column().child(page) } else { page }
+        });
+        ui.frame(100.0, 100.0, 0.0);
+        ui.act(|act| act.focus_key("page"));
+        ui.frame(100.0, 100.0, DT);
+        ui.diagnostics().join(" ")
+    };
+    assert!(said(false).contains("always called `root`"), "{}", said(false));
+    assert_eq!(said(true), "");
+}
+
+#[test]
 fn siblings_sharing_a_key_are_diagnosed() {
     // Two memoized views with one key under one parent share a state.
     let mut ui = Ui::new(theme(), |cx| {
