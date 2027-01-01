@@ -443,7 +443,14 @@ impl Ui {
                 (extent[index][0] + node.padding[2]).max(viewport[0]),
                 (extent[index][1] + node.padding[3]).max(viewport[1]),
             ];
-            let scroller = self.scrolls.entry(node.path.clone()).or_insert_with(|| Scroller::new(axis, content, viewport, build));
+            let scroller = self.scrolls.entry(node.path.clone()).or_insert_with(|| {
+                let mut scroller = Scroller::new(axis, content, viewport, build);
+                if let Some(from) = node.bound.as_ref().map(|bound| bound.starts_at).filter(|from| from.is_finite()) {
+                    scroller.raw = scroller.clamp(from);
+                    scroller.offset = Sprung::at(scroller.raw);
+                }
+                scroller
+            });
             let pulled = scroller.touching || scroller.out_of_bounds();
             scroller.axis = axis;
             scroller.content = content;

@@ -708,6 +708,45 @@ fn wheel(ui: &mut Ui, dy: f32) {
     ui.frame(W, H, DT);
 }
 
+/// A page that left the tree comes back where it was, in its first frame,
+/// and no further than it scrolls now. What moves it after that is the user.
+#[test]
+fn a_scroll_container_starts_where_it_is_told() {
+    let mut ui = Ui::new(theme(), |cx: &mut Cx| {
+        let from = cx.state("from", || Some(120.0f32)).get(cx);
+        let set = cx.state("from", || None::<f32>);
+        column()
+            .fill_width()
+            .on_key(move |act, press| {
+                set.set(act, match press.key {
+                    Key::Char('g') => None,
+                    Key::Char('b') => Some(140.0),
+                    _ => Some(5000.0),
+                });
+                Handled::Yes
+            })
+            .children(from.map(|from| feed().fill_width().scroll_from(from)))
+    });
+    let at = |ui: &Ui| ui.scroll_state("feed").map(|state| state.offset);
+    let press = |ui: &mut Ui, key: char| {
+        ui.input(Input::KeyDown { key: Key::Char(key), modifiers: Modifiers::NONE, repeat: false });
+        ui.frame(W, H, DT);
+    };
+    ui.frame(W, H, DT);
+    assert_eq!(at(&ui), Some(120.0));
+    wheel(&mut ui, -30.0);
+    assert_eq!(at(&ui), Some(150.0));
+    press(&mut ui, 'b');
+    assert_eq!(at(&ui), Some(150.0), "it is there already");
+    press(&mut ui, 'g');
+    assert_eq!(at(&ui), None);
+    press(&mut ui, 'b');
+    assert_eq!(at(&ui), Some(140.0));
+    press(&mut ui, 'g');
+    press(&mut ui, 'e');
+    assert_eq!(at(&ui), Some(200.0), "its end");
+}
+
 #[test]
 fn a_view_reads_where_its_scroll_container_is() {
     let seen = Rc::new(Cell::new(None));

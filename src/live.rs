@@ -477,6 +477,8 @@ pub(crate) struct Bound {
     pub(crate) snap: Option<crate::gesture::Snap>,
     pub(crate) fast: bool,
     pub(crate) keeps_place: bool,
+    /// Where a scroll area starts out, from its content's start.
+    pub(crate) starts_at: f32,
     pub(crate) puts_away: KeyboardDismiss,
 }
 

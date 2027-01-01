@@ -1919,6 +1919,16 @@ impl El {
         self
     }
 
+    /// Where this scroll area starts out when it appears, in points from its
+    /// content's start: a page that comes back to where
+    /// [`Ui::scroll_state`](crate::Ui::scroll_state) last saw it. It is
+    /// there in its first frame, no further than it can scroll. Said of one
+    /// already in the tree it does nothing.
+    pub fn scroll_from(mut self, offset: f32) -> Self {
+        self.bound().starts_at = offset;
+        self
+    }
+
     /// How the element looks the frame it first appears; its spring takes it
     /// from there to how it is styled. Restyles the look only (opacity,
     /// transform, fill, border, shadow), like `.hover(..)`. Implies
