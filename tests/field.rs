@@ -379,6 +379,10 @@ fn the_arrow_past_the_end_completes_in_one_step() {
     }
     let mut ui = app(false, "deepseek v4");
     type_text(&mut ui, "deep");
+    // What it completed to was for the text before this.
+    key(&mut ui, Key::Right, Modifiers::NONE);
+    assert_eq!(value(&ui), "deep");
+    ui.frame(W, H, DT);
     // Inside the text, and with Shift, the key is the caret's.
     key(&mut ui, Key::Left, Modifiers::NONE);
     key(&mut ui, Key::Right, Modifiers::NONE);
@@ -405,6 +409,7 @@ fn the_arrow_past_the_end_completes_in_one_step() {
     for over in [false, true] {
         let mut ui = app(over, "deepseek v4");
         type_text(&mut ui, "deep");
+        ui.frame(W, H, DT);
         key(&mut ui, Key::Char('a'), Modifiers::CMD);
         key(&mut ui, Key::Right, Modifiers::NONE);
         assert_eq!(value(&ui), if over { "deepseek v4" } else { "deep" });
@@ -412,6 +417,7 @@ fn the_arrow_past_the_end_completes_in_one_step() {
     // In text that reads from right to left the end is at the left.
     let mut ui = app(false, "שלום עולם");
     type_text(&mut ui, "שלום");
+    ui.frame(W, H, DT);
     key(&mut ui, Key::Left, Modifiers::NONE);
     assert_eq!(value(&ui), "שלום עולם");
 }

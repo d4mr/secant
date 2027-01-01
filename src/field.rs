@@ -1240,7 +1240,8 @@ impl Ui {
     /// Put in what the field completes to, if `key` goes past the end of its
     /// text ([`crate::El::completes_to`]).
     fn complete(&mut self, path: &str, index: usize, key: Key) -> bool {
-        let Some(completion) = self.nodes[index].field.as_ref().and_then(|field| field.completion.clone()) else {
+        let Some((completion, typed)) = self.nodes[index].field.as_ref().and_then(|field| field.completion.clone())
+        else {
             return false;
         };
         let Some(editor) = self.editors.get(path) else { return false };
@@ -1251,7 +1252,10 @@ impl Ui {
         let past_end = key == if editor.reads_rtl() { Key::Left } else { Key::Right };
         let place = (anchor == end && focus == end)
             || (completion.over_selection && anchor.min(focus) == 0 && anchor.max(focus) == end);
-        past_end && place && !editor.editor.is_composing() && completion.text != text && self.fill_field(path, &completion.text)
+        // One from before the last edit is for other words: the next build has
+        // the one for these.
+        let ready = typed == text && completion.text != text && !editor.editor.is_composing();
+        ready && past_end && place && self.fill_field(path, &completion.text)
     }
 
     fn undo_redo(&mut self, undo: bool) {
