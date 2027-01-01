@@ -1042,10 +1042,10 @@ impl Ui {
             Key::Left if plain => moving(self, |d, s| if s { d.select_left() } else { d.move_left() }),
             Key::Right if plain => moving(self, |d, s| if s { d.select_right() } else { d.move_right() }),
             Key::Left if only(false, false, true) => {
-                moving(self, |d, s| if s { d.select_word_left() } else { d.move_word_left() })
+                moving(self, |d, extend| by_word(d, extend, |d| d.select_word_left()))
             }
             Key::Right if only(false, false, true) => {
-                moving(self, |d, s| if s { d.select_word_right() } else { d.move_word_right() })
+                moving(self, |d, extend| by_word(d, extend, |d| d.select_word_right()))
             }
             Key::Left if only(true, false, false) => {
                 moving(self, |d, s| if s { d.select_to_line_start() } else { d.move_to_line_start() })
@@ -1082,7 +1082,17 @@ impl Ui {
                 Some(Handled::Yes)
             }
             Key::Backspace if only(false, false, true) => {
-                self.edit_focused(Some(Other), |e, ts, _| e.driver(ts).backdelete_word());
+                self.edit_focused(Some(Other), |e, ts, _| {
+                    let mut d = e.driver(ts);
+                    if d.editor.raw_selection().is_collapsed() {
+                        by_word(&mut d, true, |d| {
+                            let focus = d.editor.raw_selection().focus();
+                            let to = focus.previous_logical_word(d.layout()).index();
+                            d.extend_selection_to_byte(to);
+                        });
+                    }
+                    d.delete_selection();
+                });
                 Some(Handled::Yes)
             }
             Key::Backspace if only(true, false, false) => {
@@ -1105,7 +1115,7 @@ impl Ui {
                 self.edit_focused(Some(Other), |e, ts, _| {
                     let mut d = e.driver(ts);
                     if d.editor.raw_selection().is_collapsed() {
-                        d.select_word_right();
+                        by_word(&mut d, true, |d| d.select_word_right());
                     }
                     d.delete_selection();
                 });
@@ -1255,6 +1265,42 @@ impl Ui {
             to.push(current);
             editor.restore(&snap, ts);
         });
+    }
+}
+
+/// Take the caret a word on, or the selection with `extend`. `step` moves
+/// the selection's end by one of Parley's words, in which `example.com` is a
+/// single one: here a period ends a word, and goes with the word before it
+/// when that is next (`www.example.com`, then `www.example.`, then `www.`).
+fn by_word(
+    d: &mut PlainEditorDriver<'_, u32>,
+    extend: bool,
+    step: impl Fn(&mut PlainEditorDriver<'_, u32>),
+) {
+    let end = |d: &PlainEditorDriver<'_, u32>| d.editor.raw_selection().focus().index();
+    let between = |c: char| c == '.' || c.is_whitespace();
+    let from = end(d);
+    let to = loop {
+        let last = end(d);
+        step(d);
+        let to = end(d);
+        let crossed = &d.editor.raw_text()[from.min(to)..from.max(to)];
+        if to == last || crossed.contains(|c| !between(c)) {
+            break to;
+        }
+    };
+    let text = d.editor.raw_text();
+    let to = if to < from {
+        let word = text[to..from].trim_end_matches(between);
+        word.rfind('.').map_or(to, |period| to + period + 1)
+    } else {
+        let word = text[from..to].trim_start_matches(between);
+        word.find('.').map_or(to, |period| to - word.len() + period)
+    };
+    if !extend {
+        d.move_to_byte(to);
+    } else if to != end(d) {
+        d.extend_selection_to_byte(to);
     }
 }
 

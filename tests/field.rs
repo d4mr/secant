@@ -318,6 +318,51 @@ fn undo_and_redo_step_through_edits_typing_in_runs() {
 }
 
 #[test]
+fn a_period_ends_a_word() {
+    let steps = |text: &str, k: Key, m: Modifiers, start: bool| {
+        let mut ui = focused();
+        type_text(&mut ui, text);
+        if start {
+            key(&mut ui, Key::Home, Modifiers::NONE);
+        }
+        let mut seen = Vec::new();
+        for _ in 0..8 {
+            let was = (value(&ui), selection(&ui)[1]);
+            key(&mut ui, k, m);
+            if (value(&ui), selection(&ui)[1]) == was {
+                break;
+            }
+            seen.push(if value(&ui) == text { selection(&ui)[1].to_string() } else { value(&ui) });
+        }
+        seen
+    };
+    let (alt, more) = (Modifiers::ALT, Modifiers::ALT | Modifiers::SHIFT);
+    let site = "www.example.com";
+    assert_eq!(steps(site, Key::Backspace, alt, false), ["www.example.", "www.", ""]);
+    assert_eq!(steps(site, Key::Delete, alt, true), [".example.com", ".com", ""]);
+    for m in [alt, more] {
+        assert_eq!(steps(site, Key::Left, m, false), ["12", "4", "0"]);
+        assert_eq!(steps(site, Key::Right, m, true), ["3", "11", "15"]);
+    }
+    assert_eq!(steps("Hello big. world...", Key::Backspace, alt, false), ["Hello big. ", "Hello ", ""]);
+    assert_eq!(steps("big. world", Key::Right, alt, true), ["3", "10"]);
+    assert_eq!(steps("pi is 3.14", Key::Backspace, alt, false), ["pi is 3.", "pi is ", "pi ", ""]);
+    // Only periods: there is no word to go with.
+    assert_eq!(steps("...", Key::Backspace, alt, false), [""]);
+    // Hebrew reads from the right; deleting still goes back through the text.
+    assert_eq!(steps("שלום.עולם", Key::Backspace, alt, false), ["שלום.", ""]);
+    // One step to undo, and a selection is only deleted.
+    let mut ui = focused();
+    type_text(&mut ui, site);
+    key(&mut ui, Key::Backspace, alt);
+    key(&mut ui, Key::Char('z'), Modifiers::CMD);
+    assert_eq!(value(&ui), site);
+    key(&mut ui, Key::Left, Modifiers::SHIFT);
+    key(&mut ui, Key::Backspace, alt);
+    assert_eq!(value(&ui), "www.example.co");
+}
+
+#[test]
 fn the_arrow_past_the_end_completes_in_one_step() {
     fn app(over_selection: bool, to: &'static str) -> Ui {
         let mut ui = Ui::new(theme(), move |cx| {
