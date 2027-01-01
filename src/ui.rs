@@ -279,6 +279,7 @@ pub(crate) struct NodeField {
     pub(crate) on_submit: Option<PressHandler>,
     pub(crate) on_edit: Option<Rc<dyn Fn(&mut crate::store::Act, &str)>>,
     pub(crate) spans: Option<crate::field::spans::SpansOf>,
+    pub(crate) completion: Option<crate::el::Completion>,
     pub(crate) options: crate::el::FieldOptions,
 }
 
@@ -4862,6 +4863,7 @@ fn flatten(
         on_submit: spec.on_submit,
         on_edit: spec.on_edit,
         spans: spec.spans,
+        completion: spec.completion,
         options: spec.options,
     });
     let mut looks = if el.disabled { None } else { state_looks(&el.look, &el.states) };

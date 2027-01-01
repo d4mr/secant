@@ -54,6 +54,7 @@ A [`field`](crate::field) edits a `State<String>`. The text is yours to read and
 | Add | To |
 | --- | --- |
 | `.on_submit(..)` | hear Enter |
+| `.completes_to(text, over_selection)` | what the arrow past the end puts in, one step to undo |
 | `.multiline()`, `.lines(1, 6)` | break lines, and grow up to a limit |
 | `.secure()` | show bullets |
 | `.read_only()` | allow selecting and copying only |

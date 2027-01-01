@@ -1036,6 +1036,9 @@ impl Ui {
         };
         let key = press.key.folded();
         match key {
+            Key::Left | Key::Right if plain && !shift && !press.repeat && self.complete(&path, index, key) => {
+                Some(Handled::Yes)
+            }
             Key::Left if plain => moving(self, |d, s| if s { d.select_left() } else { d.move_left() }),
             Key::Right if plain => moving(self, |d, s| if s { d.select_right() } else { d.move_right() }),
             Key::Left if only(false, false, true) => {
@@ -1222,6 +1225,23 @@ impl Ui {
             },
             _ => None,
         }
+    }
+
+    /// Put in what the field completes to, if `key` goes past the end of its
+    /// text ([`crate::El::completes_to`]).
+    fn complete(&mut self, path: &str, index: usize, key: Key) -> bool {
+        let Some(completion) = self.nodes[index].field.as_ref().and_then(|field| field.completion.clone()) else {
+            return false;
+        };
+        let Some(editor) = self.editors.get(path) else { return false };
+        let text = editor.value_text();
+        let end = editor.editor.raw_text().len();
+        let selection = editor.editor.raw_selection();
+        let (anchor, focus) = (selection.anchor().index(), selection.focus().index());
+        let past_end = key == if editor.reads_rtl() { Key::Left } else { Key::Right };
+        let place = (anchor == end && focus == end)
+            || (completion.over_selection && anchor.min(focus) == 0 && anchor.max(focus) == end);
+        past_end && place && !editor.editor.is_composing() && completion.text != text && self.fill_field(path, &completion.text)
     }
 
     fn undo_redo(&mut self, undo: bool) {

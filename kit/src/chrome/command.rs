@@ -77,11 +77,12 @@ pub struct CommandRow {
     shortcut: Option<String>,
     icon: Option<Bitmap>,
     glyph: Option<Glyph>,
+    words: Option<String>,
     key: Option<Id>,
 }
 
 pub fn command_row(_cx: &impl Themed, kind: CommandKind, title: impl Into<String>) -> CommandRow {
-    CommandRow { kind, title: title.into(), detail: None, shortcut: None, icon: None, glyph: None, key: None }
+    CommandRow { kind, title: title.into(), detail: None, shortcut: None, icon: None, glyph: None, words: None, key: None }
 }
 
 impl CommandRow {
@@ -110,6 +111,14 @@ impl CommandRow {
         self
     }
 
+    /// What the field holds once this row is taken over to edit: the words
+    /// it searches for, or its address. Without any, the row can only be
+    /// chosen.
+    pub fn words(mut self, words: impl Into<String>) -> Self {
+        self.words = Some(words.into());
+        self
+    }
+
     pub fn key(mut self, key: impl Into<Id>) -> Self {
         self.key = Some(key.into());
         self
@@ -119,13 +128,15 @@ impl CommandRow {
 /// The command bar. Up and Down call `on_select` with the row to select,
 /// Enter calls `on_pick` with the selected row (or with none when there are
 /// no rows, for the query itself), Escape calls `on_dismiss`; pressing a
-/// row picks it.
+/// row picks it. Right at the end of the query puts the selected row's
+/// [`words`](CommandRow::words) in the field, to edit.
 pub struct CommandBar {
     theme: Theme,
     query: State<String>,
     placeholder: String,
     rows: Vec<CommandRow>,
     selected: Option<usize>,
+    picked: bool,
     width: f32,
     on_select: Option<Arm>,
     on_edit: Option<Edit>,
@@ -161,6 +172,7 @@ pub fn command_bar(cx: &impl Themed, query: State<String>) -> CommandBar {
         placeholder: "Search or enter address".into(),
         rows: Vec::new(),
         selected: Some(0),
+        picked: false,
         width: 560.0,
         on_select: None,
         on_edit: None,
@@ -238,6 +250,15 @@ impl CommandBar {
     /// still holds the page's own address: Enter goes there).
     pub fn selected(mut self, index: Option<usize>) -> Self {
         self.selected = index;
+        self
+    }
+
+    /// Whether the person picked the armed row (with the arrows or the
+    /// pointer) rather than it leading the list: Right then takes its words
+    /// even while the whole query is selected, as an address is when the bar
+    /// opens on it.
+    pub fn picked(mut self, picked: bool) -> Self {
+        self.picked = picked;
         self
     }
 
@@ -369,6 +390,7 @@ impl From<CommandBar> for El {
         let (up, down) = (step(-1), step(1));
         let submit = pick.clone();
         let edit = b.on_edit;
+        let completion = selected.and_then(|i| b.rows[i].words.clone());
         let mut words = field(b.query)
             // The field's key, and its placeholder as its name.
             .key(field_key.clone())
@@ -394,6 +416,9 @@ impl From<CommandBar> for El {
             })
             .shortcut_through("up", up)
             .shortcut_through("down", down);
+        if let Some(completion) = completion {
+            words = words.completes_to(completion, b.picked);
+        }
         if let Some(edit) = edit {
             let first = row_paths.first().cloned();
             words = words.on_edit(move |act, text| {

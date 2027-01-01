@@ -318,6 +318,60 @@ fn undo_and_redo_step_through_edits_typing_in_runs() {
 }
 
 #[test]
+fn the_arrow_past_the_end_completes_in_one_step() {
+    fn app(over_selection: bool, to: &'static str) -> Ui {
+        let mut ui = Ui::new(theme(), move |cx| {
+            let value = cx.state("value", String::new);
+            let shown = value.get(cx);
+            column()
+                .fill_width()
+                .child(field(value).label("Address").width(200.0).completes_to(to, over_selection))
+                .child(text(format!("echo:{shown}")))
+        });
+        ui.frame(W, H, DT);
+        click(&mut ui, "Address");
+        ui
+    }
+    let mut ui = app(false, "deepseek v4");
+    type_text(&mut ui, "deep");
+    // Inside the text, and with Shift, the key is the caret's.
+    key(&mut ui, Key::Left, Modifiers::NONE);
+    key(&mut ui, Key::Right, Modifiers::NONE);
+    assert_eq!((value(&ui), caret(&ui)), ("deep".into(), 4));
+    key(&mut ui, Key::Right, Modifiers::SHIFT);
+    key(&mut ui, Key::Left, Modifiers::NONE);
+    key(&mut ui, Key::Right, Modifiers::NONE);
+    assert_eq!(value(&ui), "deep");
+    // Held down it stops at the end.
+    ui.input(Input::KeyDown { key: Key::Right, modifiers: Modifiers::NONE, repeat: true });
+    assert_eq!(value(&ui), "deep");
+    key(&mut ui, Key::Right, Modifiers::NONE);
+    assert_eq!((value(&ui), caret(&ui)), ("deepseek v4".into(), 11));
+    ui.frame(W, H, DT);
+    assert_eq!(echo(&ui), "echo:deepseek v4", "the app hears of it as of typing");
+    type_text(&mut ui, "!");
+    key(&mut ui, Key::Char('z'), Modifiers::CMD);
+    assert_eq!(value(&ui), "deepseek v4");
+    key(&mut ui, Key::Char('z'), Modifiers::CMD);
+    assert_eq!(value(&ui), "deep", "one step");
+    key(&mut ui, Key::Char('z'), Modifiers::CMD | Modifiers::SHIFT);
+    assert_eq!(value(&ui), "deepseek v4");
+    // A text selected whole is only deselected, unless the app says so.
+    for over in [false, true] {
+        let mut ui = app(over, "deepseek v4");
+        type_text(&mut ui, "deep");
+        key(&mut ui, Key::Char('a'), Modifiers::CMD);
+        key(&mut ui, Key::Right, Modifiers::NONE);
+        assert_eq!(value(&ui), if over { "deepseek v4" } else { "deep" });
+    }
+    // In text that reads from right to left the end is at the left.
+    let mut ui = app(false, "שלום עולם");
+    type_text(&mut ui, "שלום");
+    key(&mut ui, Key::Left, Modifiers::NONE);
+    assert_eq!(value(&ui), "שלום עולם");
+}
+
+#[test]
 fn an_empty_field_shows_its_placeholder_in_a_faint_ink() {
     let mut ui = ui();
     let placeholder = "Search or enter address";

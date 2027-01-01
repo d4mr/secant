@@ -330,7 +330,15 @@ pub(crate) struct FieldSpec {
     /// Told the whole new text after every edit that changes it.
     pub on_edit: Option<Rc<dyn Fn(&mut Act, &str)>>,
     pub spans: Option<crate::field::spans::SpansOf>,
+    pub completion: Option<Completion>,
     pub options: FieldOptions,
+}
+
+/// What the arrow key past a field's end puts in it ([`El::completes_to`]).
+#[derive(Clone)]
+pub(crate) struct Completion {
+    pub text: String,
+    pub over_selection: bool,
 }
 
 /// How a field behaves besides its text and style.
@@ -668,6 +676,7 @@ pub fn field(value: State<String>) -> El {
         on_submit: None,
         on_edit: None,
         spans: None,
+        completion: None,
         options: FieldOptions::default(),
     });
     el.focusable = true;
@@ -2529,6 +2538,21 @@ impl El {
         match &mut self.field {
             Some(field) => field.on_edit = Some(Rc::new(handler)),
             None => self.misuse.push("`.on_edit(..)` only applies to a `field(..)`.".to_string()),
+        }
+        self
+    }
+
+    /// Field only: the whole text that the arrow key past the end of what is
+    /// typed puts in its place (Right, or Left in text that reads that way),
+    /// to go on editing: the row highlighted under a search. It is an edit
+    /// like typing, and one step to undo. Anywhere else, held down, or with
+    /// the same text there already, the key moves the caret. With
+    /// `over_selection` it also takes the place of a text that is selected
+    /// whole, which the key would otherwise only deselect.
+    pub fn completes_to(mut self, text: impl Into<String>, over_selection: bool) -> Self {
+        match &mut self.field {
+            Some(field) => field.completion = Some(Completion { text: text.into(), over_selection }),
+            None => self.misuse.push("`.completes_to(..)` only applies to a `field(..)`.".to_string()),
         }
         self
     }
